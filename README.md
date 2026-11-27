@@ -1,4 +1,4 @@
-# RAG 会话记忆压缩
+# RAG 会话历史压缩
 
 一个可回查记忆原话的 RAG 工作台。上传资料后可连续追问、核对回答引用。同一会话还可以普通聊天，并在历史超出 token 预算时压缩早期对话。
 
@@ -50,11 +50,11 @@ npm run dev -- --host 127.0.0.1
 3. 从回答下方打开引用或召回片段，核对原文。问答过程还会显示改写结果、各步耗时和模型用量。
 4. 连续问答触发压缩后，打开「压缩详情」，展开记忆要点并跳到支持它的用户或助手原话。手动触发步骤见 [功能验收与样例](./docs/python会话与知识库功能验收.md)。
 
-## 记忆策略
+## 会话历史压缩
 
-默认在会话历史超过 **6,000 token** 时尝试压缩，目标 **3,000 token**，优先保留最近 **4 轮**原文。参数可在会话内调整，记忆策略在创建会话时确定。
+默认在会话历史超过 **6,000 token** 时尝试压缩，目标 **3,000 token**，优先保留最近 **4 轮**原文。参数可在会话内调整，压缩方式在创建会话时确定。
 
-| 策略 | 如何使用早期历史 |
+| 压缩方式 | 如何使用早期历史 |
 | --- | --- |
 | 滚动摘要（默认） | 将移出近期窗口的对话与已有摘要合并，后续使用更新后的摘要和近期原文。 |
 | Mem0 | 将早期要点向量化写入独立的 Qdrant 集合，按当前问题检索同一会话的有效要点，并与近期原文一同使用。 |
@@ -63,7 +63,24 @@ npm run dev -- --host 127.0.0.1
 
 ## 架构与配置
 
-Vue 工作台通过 FastAPI 管理知识库、文档及会话，并接收 SSE 问答事件。后端先准备会话记忆，再判断是否需要查资料。资料问答按需改写追问，从当前知识库的有效文档版本检索，并以可引用的证据生成回答。
+Vue 工作台通过 FastAPI 管理知识库、文档及会话，并接收 SSE 问答事件。后端先准备会话上下文，再判断是否需要查资料。资料问答按需改写追问，从当前知识库的有效文档版本检索，并以可引用的证据生成回答。
+
+### 系统架构
+
+```mermaid
+flowchart TD
+    accTitle: RAG 工作台系统架构
+    accDescr: Vue 工作台通过 FastAPI 管理文档并流式问答。业务记录保存在 SQLite，文档和 Mem0 使用独立的 Qdrant 索引。
+    ui["Vue 3 工作台"] <-->|HTTP 与 SSE| api["FastAPI 后端<br/>文档管理与问答编排"]
+    api --> db[("SQLite<br/>文档、会话与引用")]
+    api --> docs[("文档 Qdrant<br/>片段索引与检索")]
+    api --> provider["百炼模型<br/>生成与向量化"]
+    api --> history["会话历史压缩<br/>滚动摘要与 Mem0"]
+    history --> provider
+    history -->|Mem0| memories[("记忆 Qdrant<br/>要点写入与召回")]
+```
+
+[后端路由](./backend/app/router_registry.py) · [文档入库与检索](./backend/app/modules/knowledge/service.py) · [会话持久化](./backend/app/modules/conversation/service.py) · [Mem0 向量存储](./backend/app/ai/memory/long_term/mem0_store.py)
 
 | 默认位置 | 用途 |
 | --- | --- |
@@ -72,6 +89,28 @@ Vue 工作台通过 FastAPI 管理知识库、文档及会话，并接收 SSE �
 | `backend/data/mem0/qdrant/` | Mem0 会话记忆向量，集合为 `rag_conversation_memories`。 |
 
 默认聊天模型为 `qwen-plus`，向量模型为 `text-embedding-v4`（1,024 维）。可以通过 `RAG_CHAT_MODEL`、`RAG_AUXILIARY_MODEL`、`RAG_EMBEDDING_MODEL` 和 `RAG_EMBEDDING_DIMENSIONS` 调整。用 `RAG_DATA_DIR` 指定数据目录，用 `QDRANT_URL` 指定文档索引使用的外部 Qdrant。Mem0 默认使用上表中的本地独立索引。
+
+### 单轮问答与历史压缩
+
+```mermaid
+flowchart TD
+    accTitle: 单轮问答与会话历史压缩
+    accDescr: 按选定的压缩方式及历史 token 阈值准备上下文，再进入普通对话或资料问答，保存成功后发送完成事件。
+    ask["读取会话历史并计算 token"] --> method{"会话的压缩方式"}
+    method -->|滚动摘要| rolling["超阈值时合并早期原话与摘要<br/>阈值内沿用当前历史"]
+    method -->|Mem0| write["超阈值时提炼早期要点<br/>并写入向量库"]
+    write --> recall["有有效要点和预算时<br/>按当前问题向量检索"]
+    rolling --> route{"需要查资料？"}
+    recall --> route
+    route -->|普通对话| reply["以 SSE 流式返回正文"]
+    route -->|资料问答| retrieve["按需改写追问<br/>检索有效文档版本"]
+    retrieve -->|引用证据或说明资料不足| reply
+    reply --> done["事务保存问答与压缩进度<br/>提交后发送 SSE 完成事件"]
+```
+
+组装上下文时，两种方式都保留预算内的近期原话。压缩或召回失败时，本轮使用预算内的历史继续回答，已保存的覆盖进度保持有效。
+
+[滚动摘要](./backend/app/ai/memory/short_term/history.py) · [Mem0 压缩与检索](./backend/app/ai/memory/long_term/compression.py) · [问答编排](./backend/app/ai/agents/chat_agent/service.py)
 
 ## 测试与评测
 
@@ -83,14 +122,27 @@ Vue 工作台通过 FastAPI 管理知识库、文档及会话，并接收 SSE �
 .\.venv\scripts\python.exe -B -m scripts.evals validate
 ```
 
-黄金集 v1 含 **12 条中文虚构会话、30 个检查点**。`replay` 给各策略相同的标准对话和文档证据，衡量压缩后能否保留关键信息。`e2e` 通过本地 API 走完整问答，记录首段正文耗时、保存完成耗时和模型用量。评测对照包括完整历史 `full`、近期窗口 `recent`、滚动摘要 `rolling` 和 `mem0`。
+黄金集 v1 含 **12 条中文虚构会话、30 个检查点**。`replay` 给各对照组相同的标准对话和文档证据，衡量压缩后能否保留关键信息。`e2e` 通过本地 API 走完整问答，记录首段正文耗时、保存完成耗时和模型用量。评测对照包括完整历史 `full`、近期窗口 `recent`、滚动摘要 `rolling` 和 `mem0`。
 
 ```powershell
 .\.venv\scripts\python.exe -B -m scripts.evals run --mode replay --case budget_changes --repeats 1
 .\.venv\scripts\python.exe -B -m scripts.evals run --mode e2e --strategy full recent rolling mem0 --repeats 3
 ```
 
-真实评测会调用百炼。可用 `--case` 限制用例、`--jobs` 调整并发、`--output` 指定应用数据目录之外的新目录。默认输出在系统临时目录的 `githubpro-evals/` 下，其中包含运行清单、逐轮记录和评测报告。**全量质量与性能结论待验收**，以对应模型与配置下的完整报告为准。
+真实评测会调用百炼。可用 `--case` 限制用例、`--jobs` 调整并发、`--output` 指定应用数据目录之外的新目录。默认输出在系统临时目录的 `githubpro-evals/` 下，其中包含运行清单、逐轮记录和评测报告。
+
+### 黄金集 v1 结果
+
+使用 `qwen-plus` 与 `text-embedding-v4` 跑完 12 条会话，每组重复三次。
+
+| 评测组 | 固定回放 | 真实端到端 | 端到端早期信息 |
+| --- | ---: | ---: | ---: |
+| 完整历史 | 90/90 | 90/90 | 36/36 |
+| 仅近期原文 | 66/90 | 60/90 | 6/36 |
+| 滚动摘要 | 90/90 | 90/90 | 36/36 |
+| Mem0 | 90/90 | 90/90 | 36/36 |
+
+在连续压缩的配对长会话中，**滚动摘要和 Mem0 都比完整历史少用约 59.7% 的 LLM 输入 token**。端到端原话审计两组各通过 12 项。结果适用于本组黄金用例与所列模型配置。
 
 ## 文档
 
