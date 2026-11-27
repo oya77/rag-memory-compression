@@ -175,7 +175,7 @@ def _completed(done: dict, ttft: float, elapsed: float) -> dict:
         "context_status": context.get("status"), "context_trace": context,
         "history_tokens_estimate": context.get("after_tokens"),
         "summary_usage": tokens.get("summary", unknown_usage), "route_usage": tokens.get("route", unknown_usage),
-        "answer_usage": tokens.get("answer", unknown_usage), "memory_usage": context.get("memory_usage"),
+        "answer_usage": tokens.get("answer", unknown_usage), "memory_usage": context.get("mem0"),
         "embedding_input_tokens_estimate": retrieval.get("embedding_input_tokens_estimate"),
         "retrieval": retrieval, "ttft_ms": ttft, "elapsed_ms": elapsed, "server_ms": done.get("complete_ms"),
     }

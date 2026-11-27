@@ -1,6 +1,6 @@
 """汇总逐轮结果，区分质量、服务失败和未知用量。"""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import ceil
 
 llm_fields = ("summary_usage", "route_usage", "answer_usage")
@@ -15,10 +15,17 @@ def _latency(records: list[dict], key: str) -> dict:
     return {"count": len(values), "p50_ms": _percentile(values, 0.5), "p95_ms": _percentile(values, 0.95)}
 
 
-def _usage(records: list[dict]) -> dict:
+def _usage(records: list[dict], mode: str) -> dict:
     result = {}
     for stage in llm_fields:
-        values = [item for record in records if (item := record.get(stage)) is not None]
+        values = [
+            record.get(stage) or (
+                {"input_tokens": 0, "output_tokens": 0}
+                if mode == "replay" and stage == "answer_usage" and record["status"] == "fixture_history"
+                else {}
+            )
+            for record in records
+        ]
         result[stage] = {}
         for key in ("input_tokens", "output_tokens"):
             known = [number for item in values if (number := item.get(key)) is not None]
@@ -26,26 +33,106 @@ def _usage(records: list[dict]) -> dict:
     for key in ("input_tokens", "output_tokens"):
         total = sum(result[stage][key]["known_sum"] for stage in llm_fields)
         unknown = sum(result[stage][key]["unknown_turns"] for stage in llm_fields)
-        result[key] = {"known_sum": total, "unknown_stage_turns": unknown, "total": total if not unknown else None}
-    result["embedding_input_tokens_estimate"] = sum(record.get("embedding_input_tokens_estimate") or 0 for record in records)
+        result[key] = {"known_sum": total, "unknown_stage_turns": unknown,
+                       "total": total if records and not unknown else None}
+    embedding = [record.get("embedding_input_tokens_estimate") for record in records]
+    embedding = [0 if value is None and row.get("route") == "chat" else value
+                 for row, value in zip(records, embedding)]
+    result["embedding_input_tokens_estimate"] = (
+        sum(embedding) if embedding and all(value is not None for value in embedding) else None
+    )
     return result
 
 
 def _quality(records: list[dict], field: str) -> dict:
-    passed = sum(bool(record.get("score", {}).get(field)) for record in records)
+    passed = sum(_passed(record, field) for record in records)
     return {"passed": passed, "count": len(records), "rate": passed / len(records) if records else None}
 
 
-def aggregate(records: list[dict], strategies: list[str], cases: dict[str, int], mode: str) -> dict:
-    summary = {"mode": mode, "strategies": {}, "acceptance": {}}
+def _passed(record: dict, field: str = "ok") -> bool:
+    return record["status"] == "done" and bool(record.get("score", {}).get(field))
+
+
+def _turn_keys(expected_turns: dict, expected_controls: dict, repeats: int) -> set[tuple]:
+    return {
+        (case, trial, turn, control, check)
+        for control, sessions in ((False, expected_turns), (True, expected_controls))
+        for case, checks in sessions.items()
+        for trial in range(1, repeats + 1)
+        for turn, check in enumerate(checks, 1)
+    }
+
+
+def _coverage(rows: list[dict], expected: set[tuple], mode: str) -> dict:
+    observed = Counter((row["case"], row["trial"], row["turn"], bool(row.get("control")), row.get("check"))
+                       for row in rows)
+    missing = expected - observed.keys()
+    unexpected = observed.keys() - expected
+    duplicates = sum(count - 1 for count in observed.values())
+    invalid = sum(
+        row.get("mode") != mode or (
+            row["status"] not in ("done", "error")
+            and not (mode == "replay" and row["status"] == "fixture_history" and not row.get("check"))
+        )
+        for row in rows
+    )
+    return {
+        "expected": len(expected), "observed": len(rows), "missing": len(missing),
+        "unexpected": len(unexpected), "duplicates": duplicates, "invalid": invalid,
+        "complete": bool(expected) and not (missing or unexpected or duplicates or invalid),
+    }
+
+
+def _memory_activity(records: list[dict], strategy: str) -> dict | None:
+    if strategy != "mem0":
+        return None
+    values = [row.get("memory_usage") or (row.get("context_trace") or {}).get("mem0") or {} for row in records]
+    result = {}
+    for key in ("written", "recalled", "write_ms", "search_ms", "embedding_tokens_estimate"):
+        numbers = [number for item in values if (number := item.get(key)) is not None]
+        result[key] = round(sum(numbers), 2) if values and len(numbers) == len(values) else None
+    return result
+
+
+def _input_saving(paired: dict, eligible: set[tuple], name: str, cases: dict[str, int]) -> dict:
+    comparison = []
+    for case, trial in eligible:
+        values = paired.get((case, trial), {})
+        full = values.get("full", {}).get("input_tokens")
+        variant = values.get(name, {})
+        if full is not None and variant.get("input_tokens") is not None and variant["compressions"] >= cases[case]:
+            comparison.append((full, variant["input_tokens"]))
+    full_total = sum(full for full, _ in comparison)
+    saving = 1 - sum(active for _, active in comparison) / full_total if full_total else None
+    return {"pairs": len(comparison), "eligible": len(eligible), "input_saving": saving}
+
+
+def aggregate(
+    records: list[dict], strategies: list[str], cases: dict[str, int], mode: str, *,
+    expected_turns: dict[str, list[str | None]] | None = None,
+    expected_controls: dict[str, list[str | None]] | None = None,
+    repeats: int | None = None, full_suite: bool = False,
+) -> dict:
+    expected = _turn_keys(expected_turns or {}, expected_controls or {}, repeats or 0)
+    coverage = {}
     paired = defaultdict(dict)
+    stats = {}
     for name in strategies:
-        rows = [row for row in records if row["strategy"] == name and not row.get("control")]
+        all_rows = [row for row in records if row["strategy"] == name]
+        rows = [row for row in all_rows if not row.get("control")]
         checks = [row for row in rows if row.get("check")]
-        failures = [row for row in rows if row["status"] == "error"]
+        failures = [row for row in all_rows if row["status"] == "error"]
+        control_failures = [row for row in all_rows if row.get("control") and (
+            row["status"] == "error" or row.get("context_status") == "fallback"
+        )]
         compressions = [row for row in rows if row.get("context_status") == "compressed"]
         plain = [row for row in rows if row.get("context_status") != "compressed"]
-        summary["strategies"][name] = {
+        coverage[name] = _coverage(all_rows, expected, mode)
+        usage = _usage(rows, mode)
+        activity = _memory_activity(rows, name)
+        if activity is not None:
+            usage["memory_embedding_input_tokens_estimate"] = activity["embedding_tokens_estimate"]
+        stats[name] = {
             "quality": _quality(checks, "ok"),
             "answer_quality": _quality(checks, "answer_ok"),
             "early_quality": _quality([row for row in checks if row.get("early")], "ok"),
@@ -53,10 +140,13 @@ def aggregate(records: list[dict], strategies: list[str], cases: dict[str, int],
             "evidence_quality": _quality([row for row in checks if row.get("expected_route") == "knowledge"
                                            or row.get("route") == "knowledge"], "evidence_ok"),
             "critical_failures": [{"case": row["case"], "check": row["check"], "trial": row["trial"]}
-                                  for row in checks if row.get("critical") and not row.get("score", {}).get("ok")],
+                                  for row in checks if row.get("critical") and not _passed(row)],
+            "control_failures": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"]}
+                                 for row in control_failures],
             "errors": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"], "error": row.get("error")}
                        for row in failures],
-            "usage": _usage(rows),
+            "usage": usage,
+            "memory_activity": activity,
             "latency": {
                 "compressed": {key: _latency(compressions, key) for key in ("ttft_ms", "elapsed_ms")},
                 "regular": {key: _latency(plain, key) for key in ("ttft_ms", "elapsed_ms")},
@@ -64,50 +154,120 @@ def aggregate(records: list[dict], strategies: list[str], cases: dict[str, int],
         }
         sessions = defaultdict(list)
         for row in rows:
-            if cases.get(row["case"], 0) >= 2:
+            if cases.get(row["case"], 0):
                 sessions[row["case"], row["trial"]].append(row)
         for key, events in sessions.items():
-            used = _usage(events)["input_tokens"]["total"]
-            actual = sum(event.get("context_status") == "compressed" for event in events)
+            used = _usage(events, mode)["input_tokens"]["total"]
+            actual = sum(event.get("context_status") == "compressed" and event["status"] != "error"
+                         for event in events)
             paired[key][name] = {
                 "input_tokens": used if all(event["status"] != "error" for event in events) else None,
                 "compressions": actual,
             }
-    stats = summary["strategies"]
+
+    eligible_run = full_suite and repeats is not None and repeats >= 3
+    compression_sessions = {(case, trial) for case, trial, _, control, _ in expected
+                            if not control and cases.get(case, 0)}
+    long_sessions = {key for key in (compression_sessions if expected else paired) if cases[key[0]] >= 2}
+    acceptance = {}
+
+    def ready(name: str) -> bool:
+        return eligible_run and coverage.get(name, {}).get("complete", False)
+
+    for name, info in stats.items():
+        acceptance[f"{name}_execution"] = not info["errors"] if ready(name) else None
+        if mode == "e2e":
+            usage = info["usage"]
+            known = [usage["input_tokens"]["total"], usage["output_tokens"]["total"],
+                     usage["embedding_input_tokens_estimate"]]
+            if name == "mem0":
+                known.append(usage["memory_embedding_input_tokens_estimate"])
+            acceptance[f"{name}_usage_complete"] = True if ready(name) and None not in known else None
+
     full = stats.get("full", {}).get("quality", {}).get("rate")
-    if full is not None:
-        summary["acceptance"]["full_quality"] = full >= 0.90
+    recent_early = stats.get("recent", {}).get("early_quality", {}).get("rate")
+    if "full" in stats:
+        acceptance["full_quality"] = full >= 0.90 if ready("full") and full is not None else None
+        acceptance["full_critical"] = not (stats["full"]["critical_failures"] or stats["full"]["control_failures"]) if ready("full") else None
+    savings = {}
     for name in ("rolling", "mem0"):
-        if name not in stats or full is None or (actual := stats[name]["quality"]["rate"]) is None:
-            continue
-        summary["acceptance"][f"{name}_quality"] = actual >= 0.90 and full - actual <= 0.05 + 1e-12
-        summary["acceptance"][f"{name}_critical"] = not stats[name]["critical_failures"]
-    comparable = [(item["full"]["input_tokens"], item["rolling"]["input_tokens"]) for item in paired.values()
-                  if {"full", "rolling"} <= item.keys() and item["rolling"]["compressions"] >= 2
-                  and item["full"]["input_tokens"] is not None and item["rolling"]["input_tokens"] is not None]
-    full_total = sum(item[0] for item in comparable)
-    saving = 1 - sum(item[1] for item in comparable) / full_total if full_total else None
-    summary["long_dialogues"] = {"pairs": len(comparable), "eligible": len(paired), "input_saving": saving,
-                                 "sessions": [{"case": case, "trial": trial, "strategies": values}
-                                              for (case, trial), values in sorted(paired.items())]}
-    if mode == "e2e" and {"full", "rolling"} <= stats.keys():
-        summary["acceptance"]["long_input_saving"] = saving is not None and len(comparable) == len(paired) and saving >= 0.20
-    return summary
+        if name in stats:
+            actual = stats[name]["quality"]["rate"]
+            early = stats[name]["early_quality"]["rate"]
+            acceptance[f"{name}_quality"] = (
+                actual >= 0.90 and full - actual <= 0.05 + 1e-12
+                if ready("full") and ready(name) and full is not None and actual is not None else None
+            )
+            acceptance[f"{name}_early_advantage"] = (
+                early - recent_early >= 0.10 - 1e-12
+                if ready("recent") and ready(name) and recent_early is not None and early is not None else None
+            )
+            acceptance[f"{name}_critical"] = not (
+                stats[name]["critical_failures"] or stats[name]["control_failures"]
+            ) if ready(name) else None
+            acceptance[f"{name}_compressions"] = all(
+                paired.get(key, {}).get(name, {}).get("compressions", 0) >= cases[key[0]]
+                for key in compression_sessions
+            ) if ready(name) and compression_sessions else None
+            if mode == "e2e":
+                saving = _input_saving(paired, long_sessions, name, cases)
+                savings[name] = saving
+                gate = "long_input_saving" if name == "rolling" else "mem0_long_input_saving"
+                acceptance[gate] = (
+                    saving["input_saving"] >= 0.20 - 1e-12
+                    if ready("full") and ready(name) and saving["input_saving"] is not None
+                    and saving["pairs"] == saving["eligible"] else None
+                )
+
+    has_baselines = {"full", "recent", "rolling"} <= stats.keys()
+    if False in acceptance.values():
+        status = "failed"
+    elif not has_baselines or not acceptance or None in acceptance.values():
+        status = "pending"
+    else:
+        status = "passed"
+    rolling = savings.get("rolling", {"pairs": 0, "eligible": len(long_sessions), "input_saving": None})
+    return {
+        "mode": mode, "strategies": stats, "acceptance": acceptance,
+        "completion": {"status": status, "full_suite": full_suite, "repeats": repeats,
+                       "required_repeats": 3, "coverage": coverage},
+        "long_dialogues": {
+            **rolling, "by_strategy": savings,
+            "sessions": [{"case": case, "trial": trial, "strategies": values}
+                         for (case, trial), values in sorted(paired.items()) if (case, trial) in long_sessions],
+        },
+    }
 
 
 def markdown(summary: dict) -> str:
     mode = "固定输入回放" if summary["mode"] == "replay" else "实际问答链路"
-    lines = [f"# 会话策略评测 · {mode}", "",
-             "| 策略 | 通过检查点 | 早期记忆 | 输入 token | 错误轮次 |",
-             "| --- | ---: | ---: | ---: | ---: |"]
+    status = {"passed": "通过", "failed": "未通过", "pending": "待验收"}[summary["completion"]["status"]]
+    lines = [f"# 会话历史压缩评测 · {mode}", "", f"**{status}**", "",
+             "| 评测组 | 通过检查点 | 早期记忆 | LLM 输入 token | LLM 输出 token | 文档向量估算 | Mem0 向量估算 | 错误轮次 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+
+    def display(number: int | None) -> str:
+        return str(number) if number is not None else "未知"
+
     for name, info in summary["strategies"].items():
         quality, early = info["quality"], info["early_quality"]
-        count = info["usage"]["input_tokens"]["total"]
-        tokens = str(count) if count is not None else "未知"
-        lines.append(f"| {name} | {quality['passed']}/{quality['count']} | {early['passed']}/{early['count']} | {tokens} | {len(info['errors'])} |")
+        usage = info["usage"]
+        mem0 = display(usage.get("memory_embedding_input_tokens_estimate")) if name == "mem0" else "—"
+        lines.append(
+            f"| {name} | {quality['passed']}/{quality['count']} | {early['passed']}/{early['count']} "
+            f"| {display(usage['input_tokens']['total'])} | {display(usage['output_tokens']['total'])} "
+            f"| {display(usage['embedding_input_tokens_estimate'])} | {mem0} | {len(info['errors'])} |"
+        )
     if summary["mode"] == "replay":
-        lines.extend(("", "固定回放仅为检查点调用回答模型。其余轮次使用标准文本推进记忆，压缩调用仍计入用量。"))
+        lines.extend(("", "固定回放仅检查点调用回答模型。其余轮次使用标准文本推进会话，压缩调用计入用量。"))
+    if summary["long_dialogues"]["by_strategy"]:
+        lines.extend(("", "## 配对长会话输入节省比例", ""))
+        for name, saving in summary["long_dialogues"]["by_strategy"].items():
+            amount = saving["input_saving"]
+            percent = f"{amount:.1%}" if amount is not None else "未知"
+            lines.append(f"- `{name}` 为 **{percent}**，可配对 {saving['pairs']}/{saving['eligible']}。")
     lines.extend(("", "## 验收指标", ""))
+    gate_status = {True: "通过", False: "未通过", None: "待验收"}
     for key, passed in summary["acceptance"].items():
-        lines.append(f"- `{key}` {'通过' if passed else '未通过'}")
+        lines.append(f"- `{key}` {gate_status[passed]}")
     return "\n".join(lines) + "\n"

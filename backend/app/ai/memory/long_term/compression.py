@@ -72,6 +72,7 @@ async def _compress(
 async def prepare_mem0(
     messages: tuple[memory.HistoryMessage, ...], state: memory.MemoryState, params: AskParams,
     *, current_question: str, scope: str, matched_window: tuple[int, ...] | None = None,
+    allow_compression: bool = True,
 ) -> memory.PreparedHistory:
     """评测可匹配滚动摘要的近期窗口，常规问答按当前会话预算选择。"""
     before = memory.count_history(messages, state.summary)
@@ -79,7 +80,7 @@ async def prepare_mem0(
     metrics = {"written": 0, "recalled": 0, "write_ms": 0.0, "search_ms": 0.0, "embedding_tokens_estimate": 0}
     records = {record["key"]: record for record in state.mem0_records or []}
     try:
-        compress = matched_window is not None or before > params.trigger_tokens
+        compress = matched_window is not None or (allow_compression and before > params.trigger_tokens)
         if matched_window is not None:
             start = len(messages) - len(matched_window)
             if start < 0 or tuple(item.id for item in messages[start:]) != tuple(matched_window):

@@ -40,6 +40,18 @@ def _raw_window(prepared, available: tuple[HistoryMessage, ...]) -> list[dict[st
     return _messages(tuple(wanted))
 
 
+def _comparison_window(prepared, available: tuple[HistoryMessage, ...], params: AskParams) -> list[dict[str, str]]:
+    if prepared.trace["status"] in {"compressed", "fallback"}:
+        return _raw_window(prepared, available)
+    return qa.baseline_history(available, params, "recent").messages
+
+
+def _with_recent(prepared, recent: list[dict[str, str]]) -> list[dict[str, str]]:
+    raw_count = len(prepared.trace["retained_message_ids"])
+    memory_count = len(prepared.messages) - raw_count
+    return [*prepared.messages[:memory_count], *recent]
+
+
 def _chunks(golden: Golden, active: list[str]) -> list[dict]:
     chunks = []
     for key in active:
@@ -125,6 +137,7 @@ async def _conversation(
             rolling = await prepare_history(rolling_input, states["rolling"], params, current_question=turn.user)
             contexts["rolling"] = ms(started)
             prepared["rolling"] = rolling
+            recent = _comparison_window(rolling, rolling_input, params)
         if "mem0" in strategies:
             from app.ai.memory.long_term.compression import prepare_mem0
 
@@ -134,6 +147,7 @@ async def _conversation(
                 _uncovered(full, states["mem0"]), states["mem0"], params,
                 current_question=turn.user, scope=scope,
                 matched_window=tuple(matched) if matched is not None else None,
+                allow_compression=False,
             )
             contexts["mem0"] = ms(started)
 
@@ -142,8 +156,10 @@ async def _conversation(
             item = prepared.get(name)
             if item:
                 history = item.messages
+                if rolling.memory.compressions or rolling.trace["status"] == "fallback":
+                    history = _with_recent(item, recent)
             elif name == "recent":
-                history = _raw_window(rolling, rolling_input)
+                history = recent
             else:
                 history = _messages(full)
             output[name] = (history, item, asyncio.create_task(_compare_answer(
@@ -155,14 +171,15 @@ async def _conversation(
                 states[name] = item.memory
             emit({
                 "mode": "replay", "case": case.id, "trial": trial, "strategy": name, "turn": index,
-                "check": turn.check.id if turn.check else None, "critical": bool(turn.check and turn.check.critical),
+                "check": turn.check.id if turn.check else None, "expected_route": turn.check.route if turn.check else None,
+                "critical": bool(turn.check and turn.check.critical),
                 "early": bool(turn.check and turn.check.early), "control": control,
                 "context_status": item.trace["status"] if item else "baseline",
                 "context_ms": contexts.get(name, 0.0),
                 "context_trace": item.trace if item else {},
                 "history_tokens_estimate": sum(model.token_count(message["content"]) for message in history),
                 "summary_usage": item.usage if item else dict(skip_usage), "route_usage": dict(skip_usage),
-                "memory_usage": item.trace.get("memory_usage") if item else None,
+                "memory_usage": item.trace.get("mem0") if item else None,
                 "embedding_input_tokens_estimate": 0,
                 **result,
             })

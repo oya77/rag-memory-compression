@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from uuid import uuid4
 
-from .dataset import load_golden
+from .dataset import expand, load_golden
 from .report import aggregate, markdown
 
 strategies = ("full", "recent", "rolling", "mem0")
@@ -66,6 +66,14 @@ def main() -> int:
         "embedding_model": config.embedding_model(), "tokenizer": config.tokenizer_name(),
     })
     records = []
+    expected_turns = {
+        case.id: [turn.check.id if turn.check else None for turn in expand(case.turns, golden.padding_text)]
+        for case in cases
+    }
+    expected_controls = {
+        case.id: [turn.check.id if turn.check else None for turn in expand(case.other_session, golden.padding_text)]
+        for case in cases if case.other_session
+    }
     try:
         with (output / "turns.jsonl").open("w", encoding="utf-8") as stream:
             def emit(record: dict) -> None:
@@ -90,7 +98,11 @@ def main() -> int:
 
                 asyncio.run(run_e2e(golden, cases, names, args.repeats, args.jobs, output, emit))
     finally:
-        summary = aggregate(records, names, {case.id: case.min_compressions for case in cases}, args.mode)
+        summary = aggregate(
+            records, names, {case.id: case.min_compressions for case in cases}, args.mode,
+            expected_turns=expected_turns, expected_controls=expected_controls,
+            repeats=args.repeats, full_suite=len(cases) == len(golden.cases),
+        )
         _dump(output / "report.json", summary)
         (output / "评测报告.md").write_text(markdown(summary), encoding="utf-8")
     print(json.dumps({"output": str(output), "checks": sum(bool(record.get("check")) for record in records)}, ensure_ascii=False))
