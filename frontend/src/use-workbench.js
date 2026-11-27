@@ -23,12 +23,13 @@ export function useWorkbench() {
   const sessions = ref([])
   const documents = ref([])
   const libraryId = ref(null)
+  const sessionLibraryId = ref(null)
   const sessionId = ref(null)
   const conversation = ref(null)
   const stream = ref(null)
   const paramsBySession = reactive(recalled('params') || {})
   const seenSessions = recalled('sessions') || {}
-  const loading = reactive({ libraries: true, sessions: false, documents: false, conversation: false })
+  const loading = reactive({ libraries: false, sessions: true, documents: false, conversation: false, sessionCreate: false, firstMessage: false })
   const errors = reactive({ libraries: '', sessions: '', documents: '', conversation: '' })
   const askErrors = reactive({})
   const requests = { libraries: 0, sessions: 0, documents: 0, conversation: 0 }
@@ -39,8 +40,10 @@ export function useWorkbench() {
   let noticeTimer
   let documentTimer
   let askController
+  let scopeRequest = 0
 
   const library = computed(() => libraries.value.find(item => item.id === libraryId.value))
+  const sessionLibrary = computed(() => libraries.value.find(item => item.id === sessionLibraryId.value))
   const params = computed(() => ({ ...defaults, ...paramsBySession[sessionId.value] }))
   const chatError = computed(() => errors.conversation || askErrors[sessionId.value] || '')
   const documentsBusy = computed(() => documentBusyId.value != null)
@@ -82,28 +85,36 @@ export function useWorkbench() {
     if (id === libraryId.value) return
     libraryId.value = id
     remember('library', id)
+    documentFeedback.value = ''
+    documents.value = []
+    await loadDocuments(id)
+  }
+
+  async function selectSessionScope(id) {
+    if (id === sessionLibraryId.value) return
+    ++scopeRequest
+    sessionLibraryId.value = id
     ++requests.conversation
     sessionId.value = null
     conversation.value = null
     loading.conversation = false
     errors.conversation = ''
-    documentFeedback.value = ''
     sessions.value = []
-    documents.value = []
-    await Promise.allSettled([loadSessions(id, true), loadDocuments(id)])
+    await loadSessions(id, true)
   }
 
-  async function loadSessions(id = libraryId.value, select = false) {
-    if (id == null || id !== libraryId.value) return
+  async function loadSessions(id = sessionLibraryId.value, select = false) {
+    if (id !== sessionLibraryId.value) return
     const request = ++requests.sessions
     loading.sessions = true
     errors.sessions = ''
+    if (select) delete askErrors[null]
     try {
       const items = await api.listConversations(id)
-      if (request !== requests.sessions || id !== libraryId.value) return
+      if (request !== requests.sessions || id !== sessionLibraryId.value) return
       sessions.value = items
       if (select && sessionId.value == null) {
-        const saved = sessions.value.find(item => item.id === seenSessions[id])
+        const saved = sessions.value.find(item => item.id === seenSessions[id ?? 'direct'])
         const next = saved || sessions.value.find(item => !item.archived) || sessions.value[0]
         if (next) await selectSession(next.id)
       }
@@ -114,12 +125,18 @@ export function useWorkbench() {
     }
   }
 
-  async function selectSession(id) {
+  async function selectSession(id, item = null) {
     sessionId.value = id
-    seenSessions[libraryId.value] = id
+    seenSessions[sessionLibraryId.value ?? 'direct'] = id
     remember('sessions', seenSessions)
-    conversation.value = null
-    await loadConversation(id)
+    conversation.value = item
+    if (item) {
+      ++requests.conversation
+      loading.conversation = false
+      errors.conversation = ''
+    } else {
+      await loadConversation(id)
+    }
   }
 
   async function loadConversation(id = sessionId.value, quiet = false) {
@@ -178,14 +195,23 @@ export function useWorkbench() {
     notify(payload.archived == null ? '知识库名称已保存' : payload.archived ? '知识库已归档' : '知识库已恢复')
   }
 
-  async function createSession(title, method) {
-    const id = libraryId.value
-    if (id == null || library.value?.archived) return
-    const item = await api.createConversation(id, { title, compression_method: method })
-    if (id !== libraryId.value) return
-    sessions.value = [item, ...sessions.value.filter(session => session.id !== item.id)]
-    await selectSession(item.id)
-    notify('会话已创建')
+  async function createSession(title, method, announce = true) {
+    if (sessionLibrary.value?.archived || loading.sessionCreate) return null
+    const scope = scopeRequest
+    loading.sessionCreate = true
+    try {
+      const item = await api.createConversation(sessionLibraryId.value, { title, compression_method: method })
+      if (scope !== scopeRequest) return null
+      ++requests.sessions
+      loading.sessions = false
+      errors.sessions = ''
+      sessions.value = [item, ...sessions.value.filter(session => session.id !== item.id)]
+      await selectSession(item.id, item)
+      if (announce) notify('会话已创建')
+      return item
+    } finally {
+      loading.sessionCreate = false
+    }
   }
 
   async function updateSession(id, payload) {
@@ -222,9 +248,24 @@ export function useWorkbench() {
   }
 
   async function ask(question) {
+    if (stream.value || loading.firstMessage || loading.sessionCreate) return
+    if (sessionId.value == null && sessionLibraryId.value == null && !loading.sessions && !errors.sessions) {
+      loading.firstMessage = true
+      delete askErrors[null]
+      const scope = scopeRequest
+      try {
+        const item = await createSession(null, 'rolling', false)
+        if (!item || item.id !== sessionId.value) return
+      } catch (error) {
+        if (scope === scopeRequest && sessionId.value == null) askErrors[null] = error.message
+        return
+      } finally {
+        loading.firstMessage = false
+      }
+    }
     const id = sessionId.value
-    const kb = libraryId.value
-    if (!conversation.value || stream.value || conversation.value.archived || library.value?.archived) return
+    const kb = sessionLibraryId.value
+    if (!conversation.value || conversation.value.archived || sessionLibrary.value?.archived) return
     delete askErrors[id]
     const payload = { question, params: { ...params.value } }
     stream.value = { conversation_id: id, question, params: payload.params, text: '', phase: 'started', steps: {} }
@@ -283,18 +324,19 @@ export function useWorkbench() {
     }
   }
 
-  onMounted(loadLibraries)
+  onMounted(() => loadSessions(null, true))
   onUnmounted(() => {
     clearTimeout(noticeTimer)
     clearTimeout(documentTimer)
     askController?.abort()
+    scopeRequest++
     for (const key of Object.keys(requests)) requests[key]++
   })
 
   return {
-    libraries, sessions, documents, libraryId, sessionId, conversation, stream,
-    library, params, chatError, documentsBusy, documentProgress, documentFeedback, notice, loading, errors,
-    loadLibraries, selectLibrary, loadSessions, selectSession, loadConversation, loadDocuments,
+    libraries, sessions, documents, libraryId, sessionLibraryId, sessionId, conversation, stream,
+    library, sessionLibrary, params, chatError, documentsBusy, documentProgress, documentFeedback, notice, loading, errors,
+    loadLibraries, selectLibrary, selectSessionScope, loadSessions, selectSession, loadConversation, loadDocuments,
     createLibrary, updateLibrary, createSession, updateSession, mutateDocument, ask, saveParams, notify,
   }
 }

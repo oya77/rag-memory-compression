@@ -108,6 +108,10 @@ async function ask(id, payload, onEvent, signal) {
   }
 }
 
+function conversations_path(kb) {
+  return kb == null ? '/conversations' : `/knowledge-bases/${kb}/conversations`
+}
+
 export const api = {
   listKnowledgeBases: () => request('/knowledge-bases'),
   createKnowledgeBase: (payload) => request('/knowledge-bases', json('POST', payload)),
@@ -118,8 +122,8 @@ export const api = {
   replaceDocument: (id, file) => request(`/documents/${id}/replace`, upload('file', [file])),
   retryDocument: (id) => request(`/documents/${id}/retry`, { method: 'POST' }),
   removeDocument: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
-  listConversations: (kb) => request(`/knowledge-bases/${kb}/conversations`),
-  createConversation: (kb, payload = {}) => request(`/knowledge-bases/${kb}/conversations`, json('POST', payload)),
+  listConversations: (kb) => request(conversations_path(kb)),
+  createConversation: (kb, payload = {}) => request(conversations_path(kb), json('POST', payload)),
   getConversation: (id) => request(`/conversations/${id}`),
   updateConversation: (id, payload) => request(`/conversations/${id}`, json('PATCH', payload)),
   runExperiment: (payload, signal) => request('/memory-experiments/run', { ...json('POST', payload), signal }),

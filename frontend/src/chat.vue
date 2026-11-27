@@ -5,6 +5,7 @@ import { answerRoute, count, method_name, retrievedChunks, routeName, traceStep 
 const props = defineProps({
   conversation: Object,
   knowledgeBase: Object,
+  allowStart: Boolean,
   readyCount: Number,
   documentsLoading: Boolean,
   documentsError: String,
@@ -101,8 +102,8 @@ function answerParts(message) {
 
 function send() {
   const question = draft.value.trim()
-  if (!question || archived.value || sending.value || props.loading || !props.conversation) return
-  submitted.value = { id: props.conversation.id, question }
+  if (!question || archived.value || sending.value || props.loading || (!props.conversation && !props.allowStart)) return
+  submitted.value = { id: props.conversation?.id ?? null, question }
   draft.value = ''
   emit('ask', question)
 }
@@ -123,14 +124,18 @@ function jump(id) {
 
 defineExpose({ jump })
 
-watch(() => props.conversation?.id, () => {
-  draft.value = ''
-  submitted.value = null
+watch(() => props.conversation?.id ?? null, (id, previous) => {
+  if (id != null && previous == null && props.busy && submitted.value?.id === null) {
+    submitted.value.id = id
+  } else {
+    draft.value = ''
+    submitted.value = null
+  }
   highlighted.value = null
 })
 
 watch(() => props.error, error => {
-  if (error && !draft.value && submitted.value?.id === props.conversation?.id) {
+  if (error && !draft.value && submitted.value?.id === (props.conversation?.id ?? null)) {
     draft.value = submitted.value.question
     submitted.value = null
   }
@@ -161,7 +166,7 @@ onMounted(() => {
     <header v-if="conversation" class="conversation-heading">
       <div>
         <h1>{{ conversation.title || '新会话' }}</h1>
-        <div class="conversation-meta">{{ method_name(conversation.compression_method) }}<span v-if="knowledgeBase?.name"> · {{ knowledgeBase.name }}</span></div>
+        <div class="conversation-meta">{{ knowledgeBase?.name ? `资料会话 · ${knowledgeBase.name}` : '普通会话' }} · {{ method_name(conversation.compression_method) }}</div>
       </div>
       <div class="chat-controls">
         <button class="history" type="button" :aria-expanded="memoryOpen" :aria-label="`历史压缩，历史 ${count(tokens)} token，触发阈值 ${count(trigger)} token，${compression}`" @click="emit('memory')">
@@ -187,16 +192,16 @@ onMounted(() => {
 
         <p v-if="loading && !conversation" class="empty" role="status">正在加载会话…</p>
         <div v-else-if="!conversation && !error" class="empty welcome">
-          <h1>{{ knowledgeBase ? '开启一段会话' : '会话历史压缩' }}</h1>
+          <h1>{{ knowledgeBase ? '开启资料会话' : '开始普通会话' }}</h1>
           <template v-if="!knowledgeBase">
-            <p>创建知识库后即可开始会话。空知识库也可以聊天，历史超过预算时会自动压缩。</p>
-            <button type="button" class="button primary" @click="emit('create')">＋ 新建知识库</button>
+            <p>发送消息即可开始。要选压缩方式，请先新建会话。</p>
+            <button type="button" class="button" :disabled="sending" @click="emit('create')">＋ 新建会话</button>
           </template>
           <p v-else-if="knowledgeBase.archived">此知识库已归档，可以回看已有会话。</p>
           <template v-else>
             <p>新建会话时选择滚动摘要或 Mem0。压缩完成后，可查看前后上下文和原话出处。</p>
             <div class="welcome-actions">
-              <button type="button" class="button primary" @click="emit('create')">＋ 新建会话</button>
+              <button type="button" class="button primary" @click="emit('create')">＋ 新建资料会话</button>
               <button type="button" class="button" @click="emit('documents')">查看文档</button>
             </div>
           </template>
@@ -264,7 +269,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <form v-if="conversation" class="composer" @submit.prevent="send">
+    <form v-if="conversation || allowStart" class="composer" @submit.prevent="send">
       <div class="composer-frame">
         <textarea
           v-model="draft"
@@ -272,7 +277,7 @@ onMounted(() => {
           rows="2"
           maxlength="24000"
           :placeholder="archived ? '恢复后可继续提问' : '输入你的问题…'"
-          :disabled="archived || loading"
+          :disabled="archived || loading || (!conversation && sending)"
           @keydown.enter="handleEnter"
         ></textarea>
         <div class="composer-actions">

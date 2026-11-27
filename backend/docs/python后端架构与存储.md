@@ -36,6 +36,8 @@
 
 ## 会话和问答
 
+普通会话在首次创建时使用现有知识库表中的内部空间，继续沿用会话外键。它在公开接口中返回 `scope: conversation` 和空的 `knowledge_base_id`。知识库会话保留各自的归属、原消息和引用，库与文档管理接口仅处理可见知识库。
+
 历史预算统计当前摘要和未被摘要覆盖的历史消息。估算使用 `cl100k_base`。**默认历史超过 4,000 token 时，向约 2,000 token 压缩，优先保留最近四轮原文。** 每轮的系统指令、检索片段和当前问题另计。
 
 压缩时用已有摘要与新增的早期历史生成下一版摘要，同时参考近期和本轮问题里的条件更正。摘要生成失败时，当轮可使用预算内的近期历史，已保存的覆盖进度继续有效。完整回答、引用、链路记录与新摘要在同一事务中保存。前端收到 `done` 后更新会话状态。
@@ -44,7 +46,7 @@
 
 成功压缩时，`qa_runs.trace.context.comparison` 留存前后摘要文本、按顺序排列的原话 ID 和各自的 token 计数。工作台从会话消息恢复完整原话。问答完成后可以重新打开会话查看当时的对比。
 
-问答先准备会话历史，再判断当前消息是否需要资料。普通对话直接流式回答。资料问答按需改写追问，按当前有效版本检索并返回带引用的回答。资料不足时回答可确认的内容并指出缺口。链路记录保存对话分流、所有召回片段及其引用状态，以及摘要、分流与改写、生成回答的模型用量。检索步骤另外记录向量查询的输入 token 估算值。
+问答先准备会话历史。普通会话直接流式回答。知识库会话按需分流、改写和检索有效文档版本，返回带引用的回答。资料不足时回答可确认的内容并指出缺口。链路记录保存对话分流、所有召回片段及其引用状态，以及摘要、分流与改写、生成回答的模型用量。检索步骤另外记录向量查询的输入 token 估算值。
 
 ## HTTP 接口
 
@@ -54,7 +56,10 @@
 | --- | --- |
 | 知识库 | `GET/POST /knowledge-bases`、`PATCH /knowledge-bases/{kb_id}` |
 | 文档 | `GET/POST /knowledge-bases/{kb_id}/documents`、`GET/DELETE /documents/{id}`、`POST /documents/{id}/replace`、`POST /documents/{id}/retry` |
-| 会话 | `GET/POST /knowledge-bases/{kb_id}/conversations`、`GET/PATCH /conversations/{id}` |
+| 普通会话 | `GET/POST /conversations` |
+| 知识库会话 | `GET/POST /knowledge-bases/{kb_id}/conversations` |
+| 会话详情与管理 | `GET/PATCH /conversations/{id}` |
 | 问答 | `POST /conversations/{id}/ask`，返回 SSE |
+| 压缩实验 | `POST /memory-experiments/run` |
 
 SSE 先发送 `started`，用 `step` 更新各阶段（`route` 标识为 `chat` 或 `knowledge`），用 `delta` 发送正文，最后用 `done` 返回保存后的消息和记忆状态。如果生成或保存失败，返回 `error`。

@@ -193,7 +193,7 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
     trace: dict = {}
     try:
         yield _event("started", {"conversation_id": context.conversation_id, "params": effective,
-                                 "compression_method": context.compression_method})
+                                 "compression_method": context.compression_method, "scope": context.scope})
 
         yield _step("context", "running")
         step_started = perf_counter()
@@ -249,14 +249,21 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
 
         yield _step("route", "running")
         kb_id = context.knowledge_base_id
-        async with db.begin():
-            kb = await knowledge.get_knowledge_base(db, kb_id)
-            library_name = kb.name
-            version_ids = await knowledge.get_search_scope(db, kb_id)
-        query, trace["route"], route_tokens = await _route(
-            question, prepared.messages, rewrite=params.rewrite, library_name=library_name,
-            has_documents=bool(version_ids),
-        )
+        version_ids = []
+        if context.scope == "conversation":
+            route_started = perf_counter()
+            query, route_tokens = question, _usage()
+            trace["route"] = {"route": "chat", "status": "done", "model": None,
+                              "reason": "ordinary_conversation", "elapsed_ms": _elapsed(route_started)}
+        else:
+            async with db.begin():
+                kb = await knowledge.get_knowledge_base(db, kb_id)
+                library_name = kb.name
+                version_ids = await knowledge.get_search_scope(db, kb_id)
+            query, trace["route"], route_tokens = await _route(
+                question, prepared.messages, rewrite=params.rewrite, library_name=library_name,
+                has_documents=bool(version_ids),
+            )
         yield _step("route", trace["route"]["status"], trace["route"])
 
         direct = trace["route"]["route"] == "chat"

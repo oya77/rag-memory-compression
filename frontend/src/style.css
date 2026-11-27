@@ -117,11 +117,14 @@ button:disabled { cursor: default; opacity: .52; }
 .mast-status .waiting { background: var(--warning); }
 .button.navigation-toggle { display: none; }
 .navigation { grid-area: nav; display: flex; flex-direction: column; gap: 16px; padding: 13px 13px 15px; background: var(--side); border-right: 1px solid var(--border); overflow: auto; }
-.library-tools { display: grid; gap: 7px; }
+.library-tools { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 18px; }
+.library-tools label { flex: 1 1 190px; max-width: 360px; }
+.library-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .section-line { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0 2px; color: var(--muted); font-size: 12px; }
-.section-line .icon { min-height: 28px; min-width: 26px; }
-.navigation select, .form-field input, .form-field select { width: 100%; min-height: 40px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); }
+.form-field input, .form-field select { width: 100%; min-height: 40px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); }
 .new-session { justify-content: flex-start; min-height: 40px; }
+.return-session { justify-content: flex-start; }
+.session-scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-status { padding: 7px 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .session-list { display: grid; gap: 4px; margin: 5px 0 0; padding: 0; list-style: none; }
 .session-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px; border: 1px solid transparent; border-radius: 7px; }

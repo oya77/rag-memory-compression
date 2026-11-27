@@ -99,9 +99,9 @@ function replaceFile(event) {
 </script>
 
 <template>
-  <section class="documents-view" aria-label="文档" :aria-busy="loading || busy">
+  <section class="documents-view" aria-label="资料问答" :aria-busy="loading || busy">
     <div class="document-heading">
-      <div><p v-if="knowledgeBase" class="document-library">{{ knowledgeBase.name }}</p><h1>文档</h1></div>
+      <h1>资料问答</h1>
       <button v-if="!readonly" class="button primary" type="button" :disabled="busy" @click="uploadinput.click()">
         <span aria-hidden="true">＋</span> 上传文档
       </button>
@@ -109,11 +109,17 @@ function replaceFile(event) {
       <input ref="replaceinput" :accept="accept" type="file" hidden @change="replaceFile">
     </div>
 
+    <slot name="libraries" />
     <p v-if="knowledgeBase?.archived" class="document-notice">知识库已归档，可回看文档。恢复知识库后可更新资料。</p>
     <p v-if="progress" class="document-notice" role="status">{{ progress }}</p>
     <p v-if="error" class="document-notice document-error" role="alert">{{ error }}</p>
 
-    <div class="document-stats" role="group" aria-label="按索引状态筛选">
+    <template v-if="!knowledgeBase">
+      <p v-if="loading" class="document-notice" role="status">正在加载知识库…</p>
+      <button v-else-if="error" class="button" type="button" @click="emit('refresh')">重试加载知识库</button>
+      <p v-else class="document-notice">创建知识库并上传文件后，即可在资料会话中查询文档。</p>
+    </template>
+    <div v-if="knowledgeBase" class="document-stats" role="group" aria-label="按索引状态筛选">
       <button
         v-for="filter in filters"
         :key="filter.value"
@@ -127,7 +133,7 @@ function replaceFile(event) {
       </button>
     </div>
 
-    <div class="document-controls">
+    <div v-if="knowledgeBase" class="document-controls">
       <input v-model="query" type="search" aria-label="搜索文件名" placeholder="搜索文件名…">
       <div class="document-tools">
         <select v-model="status" aria-label="索引状态">
@@ -139,7 +145,7 @@ function replaceFile(event) {
       </div>
     </div>
 
-    <div class="document-table-wrap">
+    <div v-if="knowledgeBase" class="document-table-wrap">
       <table class="document-table" aria-label="知识库文档">
         <thead>
           <tr>
@@ -156,7 +162,6 @@ function replaceFile(event) {
           <tr v-else-if="!visible.length">
             <td :colspan="readonly ? 3 : 4" class="document-empty">
               <template v-if="error && !rows.length">暂时无法显示文档，请刷新重试。</template>
-              <template v-else-if="!knowledgeBase">选择或创建知识库后查看文档。</template>
               <template v-else-if="query.trim() || status !== 'all'">没有符合筛选条件的文档。</template>
               <template v-else-if="readonly">暂无文档。</template>
               <template v-else>暂无文档。上传 TXT、Markdown 或文字版 PDF 后即可建立索引。</template>
@@ -244,7 +249,6 @@ function replaceFile(event) {
 
 .document-heading { margin-bottom: 20px; }
 .document-heading h1 { margin: 0; font-size: clamp(23px, 3vw, 32px); }
-.document-library { color: var(--muted); font-size: 12px; }
 .document-controls { margin-bottom: 10px; }
 
 .document-stats {

@@ -9,9 +9,9 @@ import { documentName, documentState, method_name } from './formats.js'
 import { useWorkbench } from './use-workbench.js'
 
 const {
-  libraries, sessions, documents: files, libraryId, sessionId, conversation, stream,
-  library, params, chatError, documentsBusy, documentProgress, documentFeedback, notice, loading, errors,
-  loadLibraries, selectLibrary, loadSessions, selectSession, loadConversation, loadDocuments,
+  libraries, sessions, documents: files, libraryId, sessionLibraryId, sessionId, conversation, stream,
+  library, sessionLibrary, params, chatError, documentsBusy, documentProgress, documentFeedback, notice, loading, errors,
+  loadLibraries, selectLibrary, selectSessionScope, loadSessions, selectSession, loadConversation, loadDocuments,
   createLibrary, updateLibrary, createSession, updateSession, mutateDocument, ask, saveParams,
 } = useWorkbench()
 
@@ -37,10 +37,12 @@ let previewRequest = 0
 
 const visibleSessions = computed(() => sessions.value.filter(item => Boolean(item.archived) === archiveView.value))
 const selectedSession = computed(() => sessions.value.find(item => item.id === sessionId.value))
+const sessionDocumentsMatch = computed(() => sessionLibraryId.value != null && sessionLibraryId.value === libraryId.value)
 const readyCount = computed(() => files.value.filter(item => documentState(item) === 'ready').length)
-const readonly = computed(() => libraryId.value == null || Boolean(library.value?.archived))
-const chatIssue = computed(() => errors.libraries || (!conversation.value && errors.sessions) || chatError.value)
-const chatRetryLabel = computed(() => errors.libraries ? '重连服务' : !conversation.value && errors.sessions ? '重试加载会话列表' : '刷新会话')
+const documentsReadonly = computed(() => libraryId.value == null || Boolean(library.value?.archived))
+const chatIssue = computed(() => (!conversation.value && errors.sessions) || chatError.value)
+const chatRetryLabel = computed(() => !conversation.value && errors.sessions ? '重试加载会话列表' : '刷新会话')
+const allowStart = computed(() => sessionLibraryId.value == null && sessionId.value == null && !loading.sessions && !errors.sessions)
 const latestTrace = computed(() => {
   const messages = conversation.value?.messages ?? []
   const index = messages.findLastIndex(message => message.role === 'assistant' && message.run)
@@ -59,9 +61,11 @@ function closePanel() {
 function showView(next) {
   if (next === view.value) return
   closePanel()
+  navOpen.value = false
   view.value = next
   selectedTrace.value = null
   if (next === 'chat' && sessionId.value != null && wide.matches) panel.value = 'memory'
+  if (next === 'documents' && !libraries.value.length && !loading.libraries) void loadLibraries()
 }
 
 function showPanel(next) {
@@ -94,6 +98,10 @@ function closeOverlay() {
 }
 
 watch(libraryId, () => {
+  if (panel.value === 'document') closePanel()
+})
+
+watch(sessionLibraryId, () => {
   archiveView.value = false
   navOpen.value = false
   closePanel()
@@ -150,6 +158,17 @@ function openSession(id) {
   if (id !== sessionId.value || !conversation.value) selectSession(id)
 }
 
+function openSessionScope(id) {
+  showView('chat')
+  navOpen.value = false
+  void selectSessionScope(id)
+}
+
+function openSessionDocuments() {
+  showView('documents')
+  if (sessionLibraryId.value != null) void selectLibrary(sessionLibraryId.value)
+}
+
 async function jump(id) {
   const session = sessionId.value
   if (!conversation.value?.messages?.some(message => message.id === id)) return
@@ -159,8 +178,7 @@ async function jump(id) {
 }
 
 function refreshChat() {
-  if (errors.libraries || !library.value) return loadLibraries()
-  if (!conversation.value && errors.sessions) return loadSessions(libraryId.value, true)
+  if (errors.sessions || sessionId.value == null) return loadSessions(sessionLibraryId.value, true)
   return loadConversation()
 }
 
@@ -204,11 +222,11 @@ async function runAction(operation = 'save') {
   try {
     if (kind === 'libraryCreate') {
       await createLibrary(value)
-      showView('chat')
     } else if (kind === 'libraryEdit') {
       await updateLibrary(item.id, operation === 'archive' ? { archived: !item.archived } : { name: value })
     } else if (kind === 'sessionCreate') {
-      await createSession(value || null, method.value)
+      const created = await createSession(value || null, method.value)
+      if (!created) return
       showView('chat')
       navOpen.value = false
     } else if (kind === 'sessionEdit') {
@@ -254,43 +272,27 @@ async function retry(id) {
   <div class="shell" :class="{ 'has-panel': panel, 'nav-open': navOpen }" @keydown.esc="!dialog?.open && closeOverlay()">
     <header class="masthead">
       <div class="brand">
-        <button class="button icon navigation-toggle" type="button" aria-label="知识库和会话" :aria-expanded="navOpen" @click="navOpen = !navOpen; if (navOpen) closePanel()">☰</button>
+        <button class="button icon navigation-toggle" type="button" aria-label="会话列表" :aria-expanded="navOpen" @click="navOpen = !navOpen; if (navOpen) closePanel()">☰</button>
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <span>上下文工作台</span>
       </div>
-      <span class="mast-status"><i :class="{ offline: errors.libraries, waiting: loading.libraries }"></i>{{ errors.libraries ? '连接异常' : loading.libraries ? '连接中' : '本地工作台' }}</span>
+      <span class="mast-status"><i :class="{ offline: errors.sessions, waiting: loading.sessions && !sessions.length }"></i>{{ errors.sessions ? '会话连接异常' : loading.sessions && !sessions.length ? '连接中' : '本地工作台' }}</span>
     </header>
 
-    <aside class="navigation" aria-label="知识库和会话">
-      <button v-if="!library && !loading.libraries && !errors.libraries" class="button primary new-session" type="button" @click="openAction('libraryCreate')">＋ 新建知识库</button>
-      <button v-else class="button primary new-session" type="button" :disabled="readonly" @click="openAction('sessionCreate')">＋ 新建会话</button>
-      <div class="library-tools">
-        <div class="section-line">
-          <label for="library">知识库</label>
-          <div class="row">
-            <button class="button icon quiet" type="button" aria-label="新建知识库" title="新建知识库" @click="openAction('libraryCreate')">＋</button>
-            <button class="button icon quiet" type="button" aria-label="管理知识库" title="管理知识库" :disabled="!library" @click="openAction('libraryEdit', library)">···</button>
-          </div>
-        </div>
-        <select id="library" :value="libraryId ?? ''" :disabled="loading.libraries || !libraries.length" @change="selectLibrary(Number($event.target.value))">
-          <option value="" disabled>{{ loading.libraries ? '正在加载…' : '选择知识库' }}</option>
-          <option v-for="item in libraries" :key="item.id" :value="item.id">{{ item.name }}{{ item.archived ? '（已归档）' : '' }}</option>
-        </select>
-        <div v-if="errors.libraries" class="side-status" role="alert">
-          {{ errors.libraries }} <button class="button quiet compact" type="button" @click="loadLibraries">重试</button>
-        </div>
-      </div>
+    <aside class="navigation" aria-label="会话列表">
+      <button class="button primary new-session" type="button" :disabled="loading.sessions || loading.sessionCreate || sessionLibrary?.archived" @click="openAction('sessionCreate')">＋ {{ sessionLibrary ? '新建资料会话' : '新建会话' }}</button>
+      <button v-if="sessionLibraryId != null" class="button quiet return-session" type="button" @click="openSessionScope(null)">← 返回普通会话</button>
 
       <div class="session-tools">
         <div class="section-line">
-          <span>会话</span>
-          <button class="button compact quiet" type="button" :aria-pressed="archiveView" :disabled="!library" @click="archiveView = !archiveView">归档</button>
+          <span class="session-scope" :title="sessionLibrary?.name">{{ sessionLibraryId != null ? `资料会话 · ${sessionLibrary?.name ?? ''}` : '普通会话' }}</span>
+          <button class="button compact quiet" type="button" :aria-pressed="archiveView" :disabled="loading.sessions" @click="archiveView = !archiveView">归档</button>
         </div>
         <p v-if="loading.sessions && !sessions.length" class="side-status">正在加载会话…</p>
         <div v-else-if="errors.sessions" class="side-status" role="alert">
-          {{ errors.sessions }} <button class="button quiet compact" type="button" @click="loadSessions(libraryId, true)">重试</button>
+          {{ errors.sessions }} <button class="button quiet compact" type="button" @click="loadSessions(sessionLibraryId, true)">重试</button>
         </div>
-        <p v-else-if="library && !visibleSessions.length" class="side-status">{{ archiveView ? '暂无归档会话' : '暂无会话' }}</p>
+        <p v-else-if="!visibleSessions.length" class="side-status">{{ archiveView ? '暂无归档会话' : '暂无会话' }}</p>
         <ul v-else class="session-list">
           <li v-for="item in visibleSessions" :key="item.id" :class="{ selected: item.id === sessionId }">
             <button class="session-select" type="button" :aria-current="item.id === sessionId ? 'true' : undefined" :title="item.title" @click="openSession(item.id)"><i aria-hidden="true"></i><span>{{ item.title || '新会话' }}</span></button>
@@ -298,30 +300,31 @@ async function retry(id) {
           </li>
         </ul>
       </div>
-      <div v-if="library" class="navigation-footer"><i v-if="!library.archived && readyCount" aria-hidden="true"></i>{{ library.archived ? '知识库已归档' : readyCount + ' 份文档可问答' }}</div>
+      <div v-if="sessionLibrary && (sessionLibrary.archived || sessionDocumentsMatch)" class="navigation-footer"><i v-if="!sessionLibrary.archived && readyCount" aria-hidden="true"></i>{{ sessionLibrary.archived ? '知识库已归档' : readyCount + ' 份文档可问答' }}</div>
     </aside>
 
     <nav class="toolbar" aria-label="工作台" :class="{ 'chat-toolbar': view === 'chat' }">
       <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">会话</button>
       <button type="button" :aria-pressed="view === 'experiment'" @click="showView('experiment')">压缩实验</button>
-      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">资料</button>
+      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">资料问答</button>
     </nav>
 
     <main class="workspace">
       <chat
-        v-if="view === 'chat'"
+        v-show="view === 'chat'"
         ref="chatview"
         :conversation="conversation"
-        :knowledge-base="library"
+        :knowledge-base="sessionLibrary"
+        :allow-start="allowStart"
         :ready-count="readyCount"
-        :documents-loading="loading.documents"
-        :documents-error="errors.documents"
+        :documents-loading="!sessionDocumentsMatch || loading.documents"
+        :documents-error="sessionDocumentsMatch ? errors.documents : ''"
         :params="params"
         :stream="stream"
-        :loading="loading.libraries || (loading.sessions && !conversation) || loading.conversation"
+        :loading="(loading.sessions && !conversation) || loading.conversation"
         :error="chatIssue"
         :retry-label="chatRetryLabel"
-        :busy="Boolean(stream)"
+        :busy="Boolean(stream) || loading.firstMessage"
         :memory-open="panel === 'memory'"
         @ask="ask"
         @memory="toggleMemory"
@@ -330,18 +333,18 @@ async function retry(id) {
         @retrieval="openRetrieval"
         @citation="openCitation"
         @compare="compare"
-        @documents="showView('documents')"
-        @create="openAction(library ? 'sessionCreate' : 'libraryCreate')"
+        @documents="openSessionDocuments"
+        @create="openAction('sessionCreate')"
         @refresh="refreshChat"
       />
       <documents
-        v-else-if="view === 'documents'"
+        v-if="view === 'documents'"
         :key="libraryId"
         :knowledge-base="library"
         :documents="files"
         :loading="loading.documents || loading.libraries"
         :error="documentFeedback || errors.documents || errors.libraries"
-        :readonly="readonly"
+        :readonly="documentsReadonly"
         :busy="documentsBusy"
         :progress="documentsBusy ? documentProgress : ''"
         :selected-id="preview.id"
@@ -351,7 +354,24 @@ async function retry(id) {
         @remove="confirmRemove"
         @retry="retry"
         @refresh="documentFeedback = ''; library ? loadDocuments() : loadLibraries()"
-      />
+      >
+        <template #libraries>
+          <div class="library-tools">
+            <label class="form-field">
+              知识库
+              <select :value="libraryId ?? ''" :disabled="loading.libraries || !libraries.length" @change="selectLibrary(Number($event.target.value))">
+                <option value="" disabled>{{ loading.libraries ? '正在加载…' : '选择知识库' }}</option>
+                <option v-for="item in libraries" :key="item.id" :value="item.id">{{ item.name }}{{ item.archived ? '（已归档）' : '' }}</option>
+              </select>
+            </label>
+            <div class="library-actions">
+              <button class="button" type="button" :disabled="loading.libraries" @click="openAction('libraryCreate')">＋ 新建知识库</button>
+              <button v-if="library" class="button" type="button" @click="openAction('libraryEdit', library)">管理知识库</button>
+              <button v-if="library" class="button primary" type="button" @click="openSessionScope(library.id)">打开资料会话</button>
+            </div>
+          </div>
+        </template>
+      </documents>
       <experiment v-show="view === 'experiment'" :conversation="conversation" />
     </main>
 
@@ -367,8 +387,8 @@ async function retry(id) {
       :citation="selectedCitation"
       :citation-back="citationBack"
       :preview="preview"
-      :documents="files"
-      :documents-loaded="libraryId != null && !loading.documents && !errors.documents"
+      :documents="view === 'documents' || sessionDocumentsMatch ? files : []"
+      :documents-loaded="libraryId != null && (view === 'documents' || sessionDocumentsMatch) && !loading.documents && !errors.documents"
       @close="closePanel"
       @panel="showPanel"
       @apply-params="saveParams"
@@ -401,9 +421,9 @@ async function retry(id) {
         <p v-else-if="action.kind === 'sessionEdit'" class="panel-muted">压缩方式 · {{ method_name(action.item.compression_method) }}</p>
         <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
         <div class="dialog-actions">
-          <button v-if="actionEdit" class="button" type="button" :disabled="actionBusy || (!actionLibrary && library?.archived)" @click="runAction('archive')">{{ action.item.archived ? '恢复' : '归档' }}{{ actionLibrary ? '知识库' : '会话' }}</button>
+          <button v-if="actionEdit" class="button" type="button" :disabled="actionBusy || (!actionLibrary && sessionLibrary?.archived)" @click="runAction('archive')">{{ action.item.archived ? '恢复' : '归档' }}{{ actionLibrary ? '知识库' : '会话' }}</button>
           <button v-else class="button" type="button" :disabled="actionBusy" @click="dialog.close()">取消</button>
-          <button class="button" :class="action.kind === 'documentRemove' ? 'danger' : 'primary'" type="submit" :disabled="actionBusy || (action.kind === 'sessionEdit' && library?.archived)">{{ actionBusy ? '正在处理…' : action.kind === 'documentRemove' ? '确认移出' : actionEdit ? '保存名称' : '创建' }}</button>
+          <button class="button" :class="action.kind === 'documentRemove' ? 'danger' : 'primary'" type="submit" :disabled="actionBusy || (action.kind === 'sessionEdit' && sessionLibrary?.archived)">{{ actionBusy ? '正在处理…' : action.kind === 'documentRemove' ? '确认移出' : actionEdit ? '保存名称' : '创建' }}</button>
         </div>
       </form>
     </dialog>

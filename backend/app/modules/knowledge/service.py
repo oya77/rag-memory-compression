@@ -5,6 +5,7 @@ from dataclasses import asdict
 from hashlib import sha256
 from pathlib import PureWindowsPath
 
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -35,11 +36,17 @@ from app.modules.knowledge.schemas import (
 )
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
+ordinary_base_id = 0
+_ordinary_marker = "githubpro:internal:ordinary-conversations:v1"
 logger = get_logger("knowledge")
 
 
+def _is_ordinary(row: KnowledgeBase) -> bool:
+    return row.id == ordinary_base_id and row.description == _ordinary_marker
+
+
 def _require_base(row: KnowledgeBase | None, *, writable: bool = False) -> KnowledgeBase:
-    if row is None:
+    if row is None or _is_ordinary(row):
         raise BusinessError(404, "知识库不存在")
     if writable and row.archived:
         raise BusinessError(409, "请恢复知识库后继续操作")
@@ -48,7 +55,7 @@ def _require_base(row: KnowledgeBase | None, *, writable: bool = False) -> Knowl
 
 async def list_knowledge_bases(db: AsyncSession, archived: bool | None = None) -> list[KnowledgeBaseView]:
     rows = await KnowledgeRepository(db).list_bases(archived)
-    return [KnowledgeBaseView.model_validate(row) for row in rows]
+    return [KnowledgeBaseView.model_validate(row) for row in rows if not _is_ordinary(row)]
 
 
 async def get_knowledge_base(db: AsyncSession, kb_id: int) -> KnowledgeBaseView:
@@ -57,6 +64,8 @@ async def get_knowledge_base(db: AsyncSession, kb_id: int) -> KnowledgeBaseView:
 
 
 async def create_knowledge_base(db: AsyncSession, payload: KnowledgeBaseCreate) -> KnowledgeBaseView:
+    if payload.description == _ordinary_marker:
+        raise BusinessError(422, "描述使用了系统保留值")
     async with UnitOfWork(db).transaction():
         row = await KnowledgeRepository(db).bases.add(KnowledgeBase(**payload.model_dump()))
     return KnowledgeBaseView.model_validate(row)
@@ -70,10 +79,42 @@ async def update_knowledge_base(
         changes = payload.model_dump(exclude_unset=True)
         if "description" in changes:
             changes["description"] = changes["description"] or ""
+            if changes["description"] == _ordinary_marker:
+                raise BusinessError(422, "描述使用了系统保留值")
         for field, value in changes.items():
             setattr(row, field, value)
         await db.flush()
     return KnowledgeBaseView.model_validate(row)
+
+
+async def has_ordinary_base(db: AsyncSession) -> bool:
+    row = await KnowledgeRepository(db).bases.get(ordinary_base_id, include_deleted=True)
+    return row is not None and _is_ordinary(row)
+
+
+async def ensure_ordinary_base(db: AsyncSession) -> int:
+    """在调用方的会话写事务中惰性获得身份固定的普通会话空间。"""
+    await db.execute(insert(KnowledgeBase).values(
+        id=ordinary_base_id, name="普通会话", description=_ordinary_marker,
+    ).on_conflict_do_nothing(index_elements=[KnowledgeBase.id]))
+    row = await KnowledgeRepository(db).bases.get(ordinary_base_id)
+    if row is None or not _is_ordinary(row):
+        raise BusinessError(409, "普通会话保留空间不可用，已有知识库保持原样")
+    if row.archived:
+        raise BusinessError(409, "普通会话空间不可用")
+    return row.id
+
+
+async def open_conversation_base(db: AsyncSession, kb_id: int) -> bool:
+    """检查会话归属状态，并返回该会话是否使用内部普通空间。"""
+    row = await KnowledgeRepository(db).bases.get(kb_id)
+    if row is None:
+        raise BusinessError(404, "知识库不存在")
+    ordinary = _is_ordinary(row)
+    if row.archived:
+        message = "普通会话空间不可用" if ordinary else "知识库已归档，请恢复后继续操作"
+        raise BusinessError(409, message)
+    return ordinary
 
 
 def _document_view(doc: Document, current: DocumentVersion | None, latest: DocumentVersion) -> DocumentView:
@@ -102,7 +143,10 @@ async def _lock_document(repo: KnowledgeRepository, document_id: int):
     kb_id = await repo.document_kb_id(document_id)
     if kb_id is None:
         raise BusinessError(404, "文档不存在")
-    _require_base(await repo.lock_base(kb_id), writable=True)
+    base = await repo.lock_base(kb_id)
+    if base is not None and _is_ordinary(base):
+        raise BusinessError(404, "文档不存在")
+    _require_base(base, writable=True)
     return await _document_row(repo, document_id)
 
 
@@ -115,6 +159,8 @@ async def list_documents(db: AsyncSession, kb_id: int) -> list[DocumentView]:
 async def get_document(db: AsyncSession, document_id: int) -> DocumentDetail:
     repo = KnowledgeRepository(db)
     doc, current, latest = await _document_row(repo, document_id)
+    if doc.kb_id == ordinary_base_id and await has_ordinary_base(db):
+        raise BusinessError(404, "文档不存在")
     preview, chunks = await repo.preview((current or latest).id)
     return DocumentDetail(
         **_document_view(doc, current, latest).model_dump(),

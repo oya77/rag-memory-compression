@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,7 @@ class AskContext:
     messages: tuple[HistoryMessage, ...]
     memory: MemoryState
     compression_method: str = "rolling"
+    scope: Literal["conversation", "knowledge"] = "knowledge"
 
 
 @asynccontextmanager
@@ -46,9 +48,10 @@ def _time(value: datetime) -> datetime:
     return value.replace(tzinfo=beijing) if value.tzinfo is None else value
 
 
-def _conversation_view(row: Conversation) -> dict:
+def _conversation_view(row: Conversation, *, ordinary: bool = False) -> dict:
     return {
-        "id": row.id, "knowledge_base_id": row.knowledge_base_id, "title": row.title,
+        "id": row.id, "knowledge_base_id": None if ordinary else row.knowledge_base_id, "title": row.title,
+        "scope": "conversation" if ordinary else "knowledge",
         "archived": row.archived, "created_at": _time(row.created_at), "updated_at": _time(row.updated_at),
         "compression_method": row.compression_method,
     }
@@ -98,25 +101,45 @@ def _memory_view(memory: dict) -> dict:
     return {key: value for key, value in memory.items() if key != "mem0_records"}
 
 
-async def list_conversations(db: AsyncSession, kb_id: int, archived: bool | None = None) -> list[dict]:
-    await knowledge.get_knowledge_base(db, kb_id)
+async def _list_conversations(db: AsyncSession, kb_id: int, archived: bool | None, *, ordinary: bool = False) -> list[dict]:
     repo = RecordRepository(db, Conversation)
     query = repo.query(Conversation.knowledge_base_id == kb_id)
     if archived is not None:
         query = query.where(Conversation.archived.is_(archived))
     rows = await db.scalars(query.order_by(Conversation.activity_at.desc(), Conversation.id.desc()))
-    return [_conversation_view(row) for row in rows]
+    return [_conversation_view(row, ordinary=ordinary) for row in rows]
 
 
-@transactional(channel="qa")
-async def create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate) -> dict:
-    await _open_base(db, kb_id)
+async def list_conversations(db: AsyncSession, kb_id: int, archived: bool | None = None) -> list[dict]:
+    await knowledge.get_knowledge_base(db, kb_id)
+    return await _list_conversations(db, kb_id, archived)
+
+
+async def list_ordinary_conversations(db: AsyncSession, archived: bool | None = None) -> list[dict]:
+    if not await knowledge.has_ordinary_base(db):
+        return []
+    return await _list_conversations(db, knowledge.ordinary_base_id, archived, ordinary=True)
+
+
+async def _create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate, *, ordinary: bool = False) -> dict:
     row = await RecordRepository(db, Conversation).add(Conversation(
         knowledge_base_id=kb_id, title=payload.title or "新会话", auto_title=payload.title is None,
         compression_method=payload.compression_method,
     ))
     db.add(ConversationMemory(conversation_id=row.id))
-    return {**_conversation_view(row), "messages": [], "memory": _memory_view(asdict(MemoryState()))}
+    return {**_conversation_view(row, ordinary=ordinary), "messages": [], "memory": _memory_view(asdict(MemoryState()))}
+
+
+@transactional(channel="qa")
+async def create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate) -> dict:
+    await _open_base(db, kb_id)
+    return await _create_conversation(db, kb_id, payload)
+
+
+@transactional(channel="qa")
+async def create_ordinary_conversation(db: AsyncSession, payload: ConversationCreate) -> dict:
+    kb_id = await knowledge.ensure_ordinary_base(db)
+    return await _create_conversation(db, kb_id, payload, ordinary=True)
 
 
 async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
@@ -137,7 +160,9 @@ async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
         end = offset + len(message.citations)
         views.append(_message_view(message, run, citations=statuses[offset:end]))
         offset = end
-    return {**_conversation_view(row), "messages": views, "memory": _memory_view(asdict(_memory_state(memory)))}
+    ordinary = row.knowledge_base_id == knowledge.ordinary_base_id and await knowledge.has_ordinary_base(db)
+    return {**_conversation_view(row, ordinary=ordinary), "messages": views,
+            "memory": _memory_view(asdict(_memory_state(memory)))}
 
 
 @transactional(channel="qa")
@@ -162,7 +187,7 @@ async def update_conversation(db: AsyncSession, conversation_id: int, payload: C
     kb_id = result.scalar_one_or_none()
     if kb_id is None:
         raise BusinessError(404, "会话不存在")
-    await _open_base(db, kb_id)
+    await knowledge.open_conversation_base(db, kb_id)
     return await get_conversation(db, conversation_id)
 
 
@@ -189,13 +214,14 @@ async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mod
         row = await _get_conversation(db, conversation_id)
         if row.archived:
             raise BusinessError(409, "会话已归档，请恢复后继续提问")
-        await _open_base(db, row.knowledge_base_id)
+        ordinary = await knowledge.open_conversation_base(db, row.knowledge_base_id)
         state = _memory_state(await _get_memory(db, row.id))
         method = history_mode or row.compression_method
         if method in {"full", "recent"}:
             state = MemoryState()
         messages = await _read_history(db, row.id, state.covered_message_id)
-        return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method)
+        return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method,
+                          "conversation" if ordinary else "knowledge")
 
 
 async def _validate_sources(db: AsyncSession, context: AskContext, memory: MemoryState) -> None:
@@ -253,7 +279,7 @@ async def save_answer(
     )
     if not result.rowcount:
         raise BusinessError(409, "会话在回答期间已更新，请重新提问")
-    await _open_base(db, context.knowledge_base_id)
+    await knowledge.open_conversation_base(db, context.knowledge_base_id)
     await _validate_sources(db, context, memory)
 
     user_message = Message(conversation_id=context.conversation_id, role="user", content=question)

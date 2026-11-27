@@ -453,7 +453,7 @@ function quick() {
             </div>
             <label class="form-field">优先保留最近问答 <span class="panel-muted">轮</span><input v-model.number="settings.keep_turns" type="number" required min="1" max="12"></label>
           </fieldset>
-          <details class="compression-card settings-sources">
+          <details v-if="conversation?.knowledge_base_id != null" class="compression-card settings-sources">
             <summary>资料检索</summary>
             <label class="form-field">召回片段上限 <span class="panel-muted">top_k</span><input v-model.number="settings.top_k" type="number" required min="1" max="20"></label>
             <label class="check-field"><input v-model="settings.rewrite" type="checkbox">启用追问改写</label>

@@ -24,6 +24,16 @@ async def create_conversation(kb_id: int, db: db_session, payload: ConversationC
     return response.ok(await service.create_conversation(db, kb_id, payload or ConversationCreate()), code=201)
 
 
+@router.get("/conversations")
+async def list_ordinary_conversations(db: db_session, archived: bool | None = None):
+    return response.ok(await service.list_ordinary_conversations(db, archived))
+
+
+@router.post("/conversations", status_code=201)
+async def create_ordinary_conversation(db: db_session, payload: ConversationCreate | None = None):
+    return response.ok(await service.create_ordinary_conversation(db, payload or ConversationCreate()), code=201)
+
+
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(conversation_id: int, db: db_session):
     return response.ok(await service.get_conversation(db, conversation_id))
