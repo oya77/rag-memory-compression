@@ -9,7 +9,8 @@ root = Path(__file__).resolve().parents[3]
 
 
 def load_environment() -> None:
-    """生命周期：启动。环境变量优先，.env 只补缺失值。"""
+    """依次使用进程环境、仓库根配置和后端旧配置。"""
+    load_dotenv(root.parent / ".env", override=False)
     load_dotenv(root / ".env", override=False)
 
 
