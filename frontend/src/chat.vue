@@ -254,8 +254,11 @@ onMounted(() => {
               <span class="answer-label">{{ routeName(currentRoute) }}</span>
               <div v-if="stream.text" class="answer-text">{{ stream.text }}<span class="stream-caret" aria-hidden="true"></span></div>
               <p v-else class="stream-stage">{{ phase }}…</p>
-              <div v-if="liveRetrieved" class="answer-tools">
-                <button type="button" class="button compact retrieval-button" @click="emit('retrieval', null)">召回片段（{{ liveRetrieved.length }}）</button>
+              <div class="answer-tools">
+                <button v-if="liveRetrieved" type="button" class="button compact retrieval-button" @click="emit('retrieval', null)">召回片段（{{ liveRetrieved.length }}）</button>
+                <button type="button" class="trace-button" @click="emit('trace', null)">
+                  <span aria-hidden="true">↳</span> {{ currentRoute === 'knowledge' ? '查看 RAG 过程' : '查看回答过程' }}
+                </button>
               </div>
             </div>
           </article>

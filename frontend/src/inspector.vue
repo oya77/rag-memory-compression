@@ -60,6 +60,8 @@ const run = computed(() => props.trace?.message?.run)
 const live = computed(() => Boolean(props.stream && !run.value))
 const traceData = computed(() => live.value ? props.stream.steps : run.value?.trace)
 const effectiveParams = computed(() => live.value ? props.stream.params : run.value?.params)
+const first_delta = computed(() => live.value ? props.stream.first_delta_ms : traceData.value?.first_delta_ms)
+const complete = computed(() => run.value?.complete_ms)
 
 function getStep(key) {
   return traceStep(traceData.value, key) || {}
@@ -95,10 +97,10 @@ const tokenNames = {
 const tokenRows = computed(() => {
   const explicit = run.value?.tokens || {}
   return Object.entries(explicit).flatMap(([key, value]) => {
-    if (typeof value === 'number') return [{ name: tokenNames[key] || key, value }]
+    if (typeof value === 'number' || value === null) return [{ name: tokenNames[key] || key, value }]
     if (!value || typeof value !== 'object') return []
     return Object.entries(value)
-      .filter(([, amount]) => typeof amount === 'number')
+      .filter(([, amount]) => typeof amount === 'number' || amount === null)
       .map(([field, amount]) => ({ name: (tokenNames[key] || key) + ' ' + (tokenNames[field] || field), value: amount }))
   })
 })
@@ -219,8 +221,18 @@ function reset() {
         <template v-else>
           <div class="panel-line trace-status">
             <span>{{ live ? '本轮进行中' : '本轮已完成' }}</span>
-            <small v-if="traceData?.total_ms != null" class="mono">总耗时 {{ duration({ elapsed_ms: traceData.total_ms }) }}</small>
           </div>
+          <dl v-if="first_delta != null || traceData?.total_ms != null || complete != null" class="token-list">
+            <template v-if="first_delta != null">
+              <dt>{{ live ? '首段正文（浏览器）' : '首段正文（服务端）' }}</dt><dd>{{ duration({ elapsed_ms: first_delta }) }}</dd>
+            </template>
+            <template v-if="traceData?.total_ms != null">
+              <dt>保存前处理</dt><dd>{{ duration({ elapsed_ms: traceData.total_ms }) }}</dd>
+            </template>
+            <template v-if="complete != null">
+              <dt>保存完成（服务端）</dt><dd>{{ duration({ elapsed_ms: complete }) }}</dd>
+            </template>
+          </dl>
           <div v-if="effectiveParams" class="run-params" aria-label="本轮生效参数">
             <span v-if="route !== 'chat'">top_k {{ effectiveParams.top_k }}</span>
             <span v-if="route !== 'chat'">改写 {{ effectiveParams.rewrite ? '开启' : '关闭' }}</span>
@@ -249,6 +261,7 @@ function reset() {
               </template>
               <template v-else-if="block.key === 'route'">
                 <p>{{ route ? routeName(route) : '正在判定问答路径。' }}</p>
+                <p v-if="getStep('route').warning">{{ getStep('route').warning }}</p>
               </template>
               <template v-else-if="block.key === 'rewrite'">
                 <p><strong>原问题</strong> {{ original || '—' }}</p>
@@ -258,6 +271,7 @@ function reset() {
               <template v-else-if="block.key === 'retrieve'">
                 <p v-if="live && !retrieved">等待检索结果。</p>
                 <p v-else>召回 {{ count(retrieved?.length ?? 0) }} 条<span v-if="!live"> · 引用 {{ citations.length }} 条</span></p>
+                <p v-if="getStep('retrieve').embedding_input_tokens_estimate != null">向量检索输入估算 {{ count(getStep('retrieve').embedding_input_tokens_estimate) }} token</p>
                 <button v-if="retrieved || (!live && route === 'knowledge')" class="button compact retrieval-link" type="button" @click="emit('panel', 'retrieval')">查看召回片段</button>
               </template>
               <template v-else>
@@ -277,7 +291,7 @@ function reset() {
           </details>
           <section v-if="tokenRows.length" class="panel-section">
             <h3>模型用量</h3>
-            <dl class="token-list"><template v-for="item in tokenRows" :key="item.name"><dt>{{ item.name }}</dt><dd>{{ count(item.value) }}</dd></template></dl>
+            <dl class="token-list"><template v-for="item in tokenRows" :key="item.name"><dt>{{ item.name }}</dt><dd>{{ item.value === null ? '未报告' : count(item.value) }}</dd></template></dl>
           </section>
         </template>
       </template>

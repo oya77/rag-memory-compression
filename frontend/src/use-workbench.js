@@ -231,6 +231,7 @@ export function useWorkbench() {
     askController = new AbortController()
     let completed
     try {
+      const started = performance.now()
       await api.ask(id, payload, (event, data) => {
         if (!stream.value) return
         if (event === 'started') {
@@ -246,7 +247,9 @@ export function useWorkbench() {
           else if (phase === 'context' && data.after_tokens != null) stream.value.history_tokens = data.after_tokens
         } else if (event === 'delta') {
           stream.value.phase = 'answer'
-          stream.value.text += data.text ?? ''
+          const text = data.text ?? ''
+          if (text && stream.value.first_delta_ms == null) stream.value.first_delta_ms = performance.now() - started
+          stream.value.text += text
         } else if (event === 'done') {
           completed = data
         }
@@ -255,7 +258,11 @@ export function useWorkbench() {
         ++requests.conversation
         loading.conversation = false
         const messages = [...(conversation.value.messages ?? [])]
-        for (const message of [completed.user_message, completed.message].filter(Boolean)) {
+        const answer = completed.message
+        const saved = answer?.run && Number.isFinite(completed.complete_ms)
+          ? { ...answer, run: { ...answer.run, complete_ms: completed.complete_ms } }
+          : answer
+        for (const message of [completed.user_message, saved].filter(Boolean)) {
           if (!messages.some(item => item.id === message.id)) messages.push(message)
         }
         conversation.value = { ...conversation.value, messages, memory: completed.memory ?? conversation.value.memory }
