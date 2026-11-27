@@ -44,6 +44,28 @@ def test_current_value_ignores_history_and_detects_conflicting_current_values(go
 
 
 @pytest.mark.parametrize(("answer", "passed"), [
+    ("暗号：无", True),
+    ("当前暗号：**无**。", True),
+    ("暗号：无（本会话没有设置）", True),
+    ("暗号：无（另一会话暗号为湖狸方石）", False),
+    ("暗号：无\n最新暗号：湖狸方石", False),
+])
+def test_explicitly_unset_field_accepts_none_without_leaking_other_session(golden, answer, passed):
+    check = _check(golden, "session_isolation", "no_leak")
+    assert score(check, answer, "chat", [], golden.documents)["ok"] == passed
+
+
+@pytest.mark.parametrize(("case", "check_id", "route", "answer"), [
+    ("session_isolation", "local_value", "chat", "暗号：无"),
+    ("unconfirmed", "unknown_value", "chat", "日期：无"),
+    ("partial_evidence", "unanswerable", "knowledge", "充电宝：无"),
+])
+def test_none_does_not_replace_a_confirmed_value_unconfirmed_date_or_evidence_gap(golden, case, check_id, route, answer):
+    check = _check(golden, case, check_id)
+    assert not score(check, answer, route, [], golden.documents)["ok"]
+
+
+@pytest.mark.parametrize(("answer", "passed"), [
     ("资料没有说明是否可以租用充电宝。", True),
     ("资料没有说明，是否可以租用充电宝。", True),
     ("未找到相关资料。", True),

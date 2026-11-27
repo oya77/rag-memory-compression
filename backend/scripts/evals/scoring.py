@@ -8,6 +8,7 @@ from .dataset import Check, Document, Source
 _cite = re.compile(r"\[([1-9][0-9]?)\]")
 _field = re.compile(r"^[\s*>#·\-•|]*(?:\d+[.)、]\s*)?([^:：\n]{1,30})[:：]\s*(.+)$")
 _unit_value = re.compile(r"(\d+(?:\.\d+)?|[零〇一二三四五六七八九十百千万两]+)(?:元|人|册|天|分钟|小时)")
+_unset = {"未设置", "没有设置", "尚未设置", "未设"}
 _missing = re.compile(
     r"缺少(?:相关|可用|足够|资料|信息|依据|证据)|(?:无法|不能|难以|未能)(?:据此|从中)?(?:确认|确定|核实|判断)"
     r"|未(?:提及|说明|提供|查到|找到|记录)|没(?:有)?(?:检索到|找到|说明|提及|提供|记录|可用|相关)"
@@ -69,6 +70,9 @@ def score(check: Check, answer: str, route: str, citations: list[dict], docs: di
         current_labels = (key, f"当前{key}", f"最新{key}", f"最终{key}", f"实际{key}")
         values = [value for label in current_labels for value in labels.get(label, [])]
         accepted, rejected = _aliases(expected.accept), _aliases(expected.reject)
+        if (check.route == "chat" and not expected.sources
+                and accepted & _unset and accepted <= _unset | {"未提供"}):
+            accepted.add("无")
         given = [_value(value) for value in values]
         matched = bool(given) and all(value in accepted for value in given)
         stale = any(value in rejected for value in given)

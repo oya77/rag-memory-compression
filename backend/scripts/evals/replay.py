@@ -9,6 +9,7 @@ from app.ai.agents.chat_agent import service as qa
 from app.ai.prompts.qa import answer_prompt, chat_prompt
 from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
 from app.ai.llm.providers import dashscope as model
+from app.ai.memory.long_term import mem0_store
 from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history, prepare_history
 from app.ai.rag.ingestion.parsing import parse_document
 from app.modules.conversation.schemas import AskParams
@@ -212,4 +213,11 @@ async def run_replay(
             turns = expand(case.turns, golden.padding_text)
             await _conversation(golden, case, turns, scope, strategies, emit, trial)
 
-    await asyncio.gather(*(run(case, trial) for trial in range(1, repeats + 1) for case in cases))
+    try:
+        async with asyncio.TaskGroup() as group:
+            for trial in range(1, repeats + 1):
+                for case in cases:
+                    group.create_task(run(case, trial))
+    finally:
+        if "mem0" in strategies:
+            await mem0_store.close()
