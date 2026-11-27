@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import { documentState } from './formats.js'
 
 const props = defineProps({
   documents: { type: Array, default: () => [] },
@@ -50,10 +51,11 @@ const rows = computed(() => props.documents.map((document) => {
     id: document.id,
     name: document.filename,
     type: filetypes[document.file_type] || '文档',
-    state: document.status,
+    state: documentState(document),
     version: (current ?? latest)?.number,
     pending: replacement?.status === 'processing',
     replacementfailed: replacement?.status === 'failed',
+    indexing: latest?.status === 'processing',
     stage: stages[latest?.stage],
     error: latest?.error_message,
     date: document.updated_at,
@@ -192,7 +194,7 @@ function replaceFile(event) {
             <td class="document-date"><time :datetime="row.date">{{ row.time }}</time></td>
             <td v-if="!readonly" class="document-actions">
               <button
-                v-if="row.state === 'ready' && !row.pending"
+                v-if="(row.state === 'ready' || row.state === 'failed') && !row.indexing"
                 class="button row-action"
                 type="button"
                 :aria-label="`替换 ${row.name}`"
@@ -224,7 +226,8 @@ function replaceFile(event) {
 
 <style scoped>
 .documents-view {
-  flex: 1;
+  height: 100%;
+  min-height: 0;
   min-width: 0;
   overflow: auto;
   padding: clamp(16px, 3vw, 34px);

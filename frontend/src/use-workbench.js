@@ -178,10 +178,10 @@ export function useWorkbench() {
     notify(payload.archived == null ? '知识库名称已保存' : payload.archived ? '知识库已归档' : '知识库已恢复')
   }
 
-  async function createSession(title) {
+  async function createSession(title, method) {
     const id = libraryId.value
     if (id == null || library.value?.archived) return
-    const item = await api.createConversation(id, { title })
+    const item = await api.createConversation(id, { title, compression_method: method })
     if (id !== libraryId.value) return
     sessions.value = [item, ...sessions.value.filter(session => session.id !== item.id)]
     await selectSession(item.id)

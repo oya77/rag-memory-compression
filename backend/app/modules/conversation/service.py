@@ -7,11 +7,11 @@ from datetime import datetime
 from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history
 from app.core.database.mixins import beijing
 from app.core.database.repository import RecordRepository
 from app.core.database.transaction import transactional
 from app.core.exceptions.errors import BusinessError
-from app.modules.conversation.memory import HistoryMessage, MemoryState, count_history
 from app.modules.conversation.models import Conversation, ConversationMemory, Message, QaRun
 from app.modules.conversation.schemas import ConversationCreate, ConversationUpdate
 from app.modules.knowledge import service as knowledge
@@ -26,6 +26,7 @@ class AskContext:
     revision: int
     messages: tuple[HistoryMessage, ...]
     memory: MemoryState
+    compression_method: str = "rolling"
 
 
 @asynccontextmanager
@@ -49,6 +50,7 @@ def _conversation_view(row: Conversation) -> dict:
     return {
         "id": row.id, "knowledge_base_id": row.knowledge_base_id, "title": row.title,
         "archived": row.archived, "created_at": _time(row.created_at), "updated_at": _time(row.updated_at),
+        "compression_method": row.compression_method,
     }
 
 
@@ -88,7 +90,12 @@ def _memory_state(row: ConversationMemory | None) -> MemoryState:
         summary=row.summary, covered_message_id=row.covered_message_id,
         before_tokens=row.before_tokens, after_tokens=row.after_tokens,
         retained_turns=row.retained_turns, compressions=row.compressions, history_tokens=row.history_tokens,
+        summary_items=row.summary_items, mem0_records=row.mem0_records,
     )
+
+
+def _memory_view(memory: dict) -> dict:
+    return {key: value for key, value in memory.items() if key != "mem0_records"}
 
 
 async def list_conversations(db: AsyncSession, kb_id: int, archived: bool | None = None) -> list[dict]:
@@ -106,9 +113,10 @@ async def create_conversation(db: AsyncSession, kb_id: int, payload: Conversatio
     await _open_base(db, kb_id)
     row = await RecordRepository(db, Conversation).add(Conversation(
         knowledge_base_id=kb_id, title=payload.title or "新会话", auto_title=payload.title is None,
+        compression_method=payload.compression_method,
     ))
     db.add(ConversationMemory(conversation_id=row.id))
-    return {**_conversation_view(row), "messages": [], "memory": asdict(MemoryState())}
+    return {**_conversation_view(row), "messages": [], "memory": _memory_view(asdict(MemoryState()))}
 
 
 async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
@@ -129,7 +137,7 @@ async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
         end = offset + len(message.citations)
         views.append(_message_view(message, run, citations=statuses[offset:end]))
         offset = end
-    return {**_conversation_view(row), "messages": views, "memory": asdict(_memory_state(memory))}
+    return {**_conversation_view(row), "messages": views, "memory": _memory_view(asdict(_memory_state(memory)))}
 
 
 @transactional(channel="qa")
@@ -158,7 +166,7 @@ async def update_conversation(db: AsyncSession, conversation_id: int, payload: C
     return await get_conversation(db, conversation_id)
 
 
-async def get_ask_context(db: AsyncSession, conversation_id: int) -> AskContext:
+async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mode: str | None = None) -> AskContext:
     # 只在读取时持有连接，模型调用期间不占用数据库事务。
     async with db.begin():
         row = await _get_conversation(db, conversation_id)
@@ -166,6 +174,9 @@ async def get_ask_context(db: AsyncSession, conversation_id: int) -> AskContext:
             raise BusinessError(409, "会话已归档，请恢复后继续提问")
         await _open_base(db, row.knowledge_base_id)
         state = _memory_state(await _get_memory(db, row.id))
+        method = history_mode or row.compression_method
+        if method in {"full", "recent"}:
+            state = MemoryState()
         messages = await db.execute(
             select(Message.id, Message.role, Message.content)
             .where(
@@ -177,7 +188,26 @@ async def get_ask_context(db: AsyncSession, conversation_id: int) -> AskContext:
         )
         return AskContext(row.id, row.knowledge_base_id, row.revision, tuple(
             HistoryMessage(*message) for message in messages
-        ), state)
+        ), state, method)
+
+
+async def _validate_sources(db: AsyncSession, context: AskContext, memory: MemoryState) -> None:
+    if memory.summary_items == context.memory.summary_items and memory.mem0_records == context.memory.mem0_records:
+        return
+    items = [*(memory.summary_items or []), *(memory.mem0_records or [])]
+    ids = {source for item in items for source in item["source_message_ids"]}
+    if not ids:
+        return
+    # 分批校验以兼容 SQLite 的绑定参数限制。
+    sources = sorted(ids)
+    for start in range(0, len(sources), 500):
+        batch = sources[start:start + 500]
+        rows = await db.scalars(select(Message.id).where(
+            Message.conversation_id == context.conversation_id,
+            Message.id.in_(batch), Message.id <= (memory.covered_message_id or 0), Message.is_deleted.is_(False),
+        ))
+        if set(rows) != set(batch):
+            raise BusinessError(409, "压缩出处已变化，请重试本轮问答")
 
 
 @transactional(channel="qa")
@@ -217,6 +247,7 @@ async def save_answer(
     if not result.rowcount:
         raise BusinessError(409, "会话在回答期间已更新，请重新提问")
     await _open_base(db, context.knowledge_base_id)
+    await _validate_sources(db, context, memory)
 
     user_message = Message(conversation_id=context.conversation_id, role="user", content=question)
     message = Message(conversation_id=context.conversation_id, role="assistant", content=answer, citations=citations)
@@ -240,5 +271,5 @@ async def save_answer(
         "conversation_id": context.conversation_id,
         "user_message": _message_view(user_message),
         "message": _message_view(message, run, citations=current_citations),
-        "memory": state,
+        "memory": _memory_view(state),
     }

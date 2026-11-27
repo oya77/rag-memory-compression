@@ -8,18 +8,19 @@ from pathlib import PureWindowsPath
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from app.core.database.session import get_session_factory
-from app.core.database.transaction import UnitOfWork
-from app.core.exceptions.errors import BusinessError
-from app.core.logging import get_logger
-from app.integrations import model, qdrant
-from app.modules.knowledge.models import Document, DocumentVersion, KnowledgeBase
-from app.modules.knowledge.parsing import (
+from app.ai.llm.providers import dashscope as model
+from app.ai.rag.ingestion.parsing import (
     CHUNK_OVERLAP_TOKENS,
     MAX_CHUNK_TOKENS,
     detect_file_type,
     parse_document,
 )
+from app.ai.rag.retrieval import qdrant
+from app.core.database.session import get_session_factory
+from app.core.database.transaction import UnitOfWork
+from app.core.exceptions.errors import BusinessError
+from app.core.logging import get_logger
+from app.modules.knowledge.models import Document, DocumentVersion, KnowledgeBase
 from app.modules.knowledge.repository import KnowledgeRepository
 from app.modules.knowledge.schemas import (
     DocumentDetail,

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
-import { count, defaults, documentName, location } from './formats.js'
+import { answerRoute, count, defaults, documentName, location, method_name, retrievedChunks, routeName, traceStep } from './formats.js'
 
 const props = defineProps({
   panel: { type: String, required: true },
@@ -14,7 +14,7 @@ const props = defineProps({
   documents: { type: Array, required: true },
   documentsLoaded: Boolean,
 })
-const emit = defineEmits(['close', 'panel', 'apply-params', 'citation', 'retry-preview'])
+const emit = defineEmits(['close', 'panel', 'apply-params', 'citation', 'retry-preview', 'jump'])
 
 const settings = reactive({ ...props.params })
 const settingsError = ref('')
@@ -23,19 +23,34 @@ const settingsSaved = ref(false)
 const titles = {
   memory: '记忆压缩',
   trace: 'RAG 过程',
+  retrieval: '召回片段',
   settings: '会话参数',
   citation: '引用原文',
   document: '文档详情',
-  mem0: 'Mem0 策略预留',
 }
 const blocks = [
   { key: 'context', name: '会话上下文与压缩' },
+  { key: 'route', name: '问答路径' },
   { key: 'rewrite', name: '追问改写' },
   { key: 'retrieve', name: '文档检索' },
   { key: 'answer', name: '生成回答' },
 ]
 const stages = { queued: '等待处理', parsing: '解析与切片', embedding: '生成向量', indexing: '写入索引', complete: '索引就绪' }
-const memory = computed(() => props.stream?.memory ?? props.conversation?.memory)
+const method = computed(() => props.conversation?.compression_method ?? 'rolling')
+const memory = computed(() => props.conversation?.memory)
+const items = computed(() => memory.value?.summary_items)
+const sources = computed(() => new Map((props.conversation?.messages ?? []).map((message, index) => [message.id, {
+  ...message,
+  label: (message.role === 'user' ? '用户' : '助手') + ' · 第 ' + (index + 1) + ' 条消息',
+}])))
+
+const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' })
+
+function timestamp(value) {
+  const date = new Date(value)
+  return value && !Number.isNaN(date.valueOf()) ? clock.format(date) : ''
+}
+
 const covered = computed(() => {
   if (memory.value?.covered_message_id == null) return null
   const index = props.conversation?.messages?.findIndex(item => item.id === memory.value.covered_message_id) ?? -1
@@ -47,16 +62,22 @@ const traceData = computed(() => live.value ? props.stream.steps : run.value?.tr
 const effectiveParams = computed(() => live.value ? props.stream.params : run.value?.params)
 
 function getStep(key) {
-  if (Array.isArray(traceData.value)) return traceData.value.find(item => [item.step, item.stage, item.name, item.phase].includes(key)) || {}
-  return traceData.value?.[key] || {}
+  return traceStep(traceData.value, key) || {}
 }
 
-const retrieved = computed(() => {
-  const step = getStep('retrieve')
-  const items = step.retrieved ?? step.results ?? step.hits ?? step.chunks ?? traceData.value?.retrieved
-  return Array.isArray(items) ? items : []
-})
+const context = computed(() => getStep('context'))
+const trace_method = computed(() => context.value.compression_method ?? method.value)
+const compression_status = computed(() => context.value.compression_status ?? context.value.status)
+const route = computed(() => live.value ? getStep('route').route : answerRoute(run.value))
+const title = computed(() => props.panel === 'trace' && route.value === 'chat' ? '回答过程' : titles[props.panel])
+const visibleBlocks = computed(() => blocks.filter(({ key }) => {
+  if (key === 'route') return live.value || Boolean(route.value)
+  if (key === 'rewrite' || key === 'retrieve') return route.value !== 'chat'
+  return true
+}))
+const retrieved = computed(() => retrievedChunks(traceData.value))
 const citations = computed(() => props.trace?.message?.citations ?? [])
+const citedNumbers = computed(() => new Set(citations.value.map(source => Number(source.number))))
 const original = computed(() => props.trace?.question || getStep('rewrite').original_question || (live.value ? props.stream.question : ''))
 const rewritten = computed(() => run.value?.rewritten_question || getStep('rewrite').rewritten_question || getStep('rewrite').query)
 const selectedDocument = computed(() => props.preview?.item)
@@ -69,7 +90,7 @@ const tokenNames = {
   input_tokens: '输入 token', output_tokens: '输出 token', total_tokens: '总 token',
   history_tokens: '历史 token', query_tokens: '问题 token', retrieval_tokens: '检索片段 token',
   context_tokens: '上下文 token', prompt_tokens: '提示词 token', completion_tokens: '回答 token',
-  summary: '摘要', compression: '记忆压缩', rewrite: '改写', answer: '回答', total: '整轮合计',
+  summary: '摘要', compression: '记忆压缩', route: '分流与改写', rewrite: '改写', answer: '回答', total: '整轮合计',
 }
 const tokenRows = computed(() => {
   const explicit = run.value?.tokens || {}
@@ -85,6 +106,18 @@ const tokenRows = computed(() => {
 function duration(step) {
   const value = step.duration_ms ?? step.elapsed_ms ?? step.ms
   return value == null ? '—' : count(Math.round(value)) + ' ms'
+}
+
+function chunkLocation(item) {
+  const source = location(item)
+  if (source) return source
+  const legacyIndex = /^\d+:(\d+)$/.exec(item.chunk_id ?? '')?.[1]
+  const index = item.chunk_index ?? (legacyIndex == null ? null : Number(legacyIndex))
+  return Number.isInteger(index) && index >= 0 ? '文档第 ' + (index + 1) + ' 个片段' : ''
+}
+
+function wasCited(item) {
+  return item.cited ?? citedNumbers.value.has(Number(item.number))
 }
 
 function citeStatus(citation) {
@@ -116,21 +149,22 @@ function reset() {
 </script>
 
 <template>
-  <aside class="inspector" :aria-label="titles[panel]">
+  <aside class="inspector" :aria-label="title">
     <div class="inspector-heading">
-      <h2>{{ titles[panel] }}</h2>
+      <h2>{{ title }}</h2>
       <button class="button icon quiet" type="button" aria-label="关闭详情" @click="emit('close')">×</button>
     </div>
 
     <nav v-if="panel === 'memory' || panel === 'trace'" class="inspector-tabs" aria-label="问答详情">
       <button type="button" :aria-pressed="panel === 'memory'" @click="emit('panel', 'memory')">压缩详情</button>
-      <button type="button" :aria-pressed="panel === 'trace'" @click="emit('panel', 'trace')">RAG 过程</button>
+      <button type="button" :aria-pressed="panel === 'trace'" @click="emit('panel', 'trace')">{{ route === 'chat' ? '回答过程' : 'RAG 过程' }}</button>
     </nav>
 
     <div class="inspector-content">
       <template v-if="panel === 'memory'">
         <p v-if="!conversation" class="panel-muted">选择会话后查看记忆。</p>
         <template v-else>
+          <p class="panel-muted">记忆策略 · {{ method_name(method) }}</p>
           <div class="panel-line">
             <span>当前历史 <b>{{ count(stream?.history_tokens ?? memory?.history_tokens ?? 0) }}</b> token</span>
             <span class="badge" :class="{ good: memory?.compressions }">{{ memory?.compressions ? '已压缩 ' + memory.compressions + ' 次' : '尚未压缩' }}</span>
@@ -144,16 +178,43 @@ function reset() {
             </div>
           </section>
           <section class="panel-section">
-            <div class="panel-line"><h3>当前摘要</h3><span class="badge">只读</span></div>
+            <div class="panel-line"><h3>{{ method === 'mem0' ? '最近注入的记忆' : '当前摘要' }}</h3><span class="badge">只读</span></div>
             <p class="panel-muted">覆盖范围 · {{ covered || '暂无' }}</p>
-            <blockquote v-if="memory?.summary" class="source-text">{{ memory.summary }}</blockquote>
+            <ul v-if="items?.length" class="memory-items">
+              <li v-for="(item, index) in items" :key="item.text + ':' + index">
+                <p class="memory-text">{{ item.text }}</p>
+                <details v-if="item.source_message_ids.length" class="memory-source">
+                  <summary>查看会话原话（{{ item.source_message_ids.length }}）</summary>
+                  <ol class="memory-items">
+                    <li v-for="id in item.source_message_ids" :key="id">
+                      <template v-if="sources.has(id)">
+                        <div class="panel-line">
+                          <span>{{ sources.get(id).label }}</span>
+                          <time v-if="timestamp(sources.get(id).created_at)" class="panel-muted" :datetime="sources.get(id).created_at">{{ timestamp(sources.get(id).created_at) }}</time>
+                        </div>
+                        <blockquote class="source-text">{{ sources.get(id).content }}</blockquote>
+                        <button class="button compact" type="button" @click="emit('jump', id)">跳到原消息</button>
+                      </template>
+                      <p v-else class="panel-muted">原消息暂不可查看。</p>
+                    </li>
+                  </ol>
+                </details>
+                <p v-else class="panel-muted">暂无逐条出处。</p>
+              </li>
+            </ul>
+            <template v-else-if="!Array.isArray(items) && memory?.summary">
+              <blockquote class="source-text">{{ memory.summary }}</blockquote>
+              <p class="panel-muted">这份摘要暂无逐条出处。</p>
+            </template>
+            <p v-else-if="method === 'mem0'" class="panel-muted">暂无已注入的 Mem0 记忆。</p>
+            <p v-else-if="Array.isArray(items)" class="panel-muted">暂无需要保留的摘要要点。</p>
             <p v-else class="panel-muted">超过 {{ count(params.trigger_tokens) }} token 后，发送下一条问题时尝试生成摘要。</p>
           </section>
         </template>
       </template>
 
       <template v-else-if="panel === 'trace'">
-        <div class="panel-line"><span class="panel-muted">记忆策略 · 滚动摘要</span><button class="button quiet compact" type="button" @click="emit('panel', 'mem0')">Mem0 流程</button></div>
+        <p class="panel-muted">记忆策略 · {{ method_name(trace_method) }}</p>
         <p v-if="!run && !live" class="panel-muted">提交问题后可查看当轮过程。</p>
         <template v-else>
           <div class="panel-line trace-status">
@@ -161,22 +222,33 @@ function reset() {
             <small v-if="traceData?.total_ms != null" class="mono">总耗时 {{ duration({ elapsed_ms: traceData.total_ms }) }}</small>
           </div>
           <div v-if="effectiveParams" class="run-params" aria-label="本轮生效参数">
-            <span>top_k {{ effectiveParams.top_k }}</span>
-            <span>改写 {{ effectiveParams.rewrite ? '开启' : '关闭' }}</span>
+            <span v-if="route !== 'chat'">top_k {{ effectiveParams.top_k }}</span>
+            <span v-if="route !== 'chat'">改写 {{ effectiveParams.rewrite ? '开启' : '关闭' }}</span>
             <span>阈值 {{ count(effectiveParams.trigger_tokens) }}</span>
             <span>目标 {{ count(effectiveParams.target_tokens) }}</span>
             <span>保留 {{ effectiveParams.keep_turns }} 轮</span>
           </div>
-          <details v-for="(block, index) in blocks" :key="block.key" class="trace-step" open>
+          <details v-for="(block, index) in visibleBlocks" :key="block.key" class="trace-step" open>
             <summary><b aria-hidden="true">{{ index + 1 }}</b><span>{{ block.name }}</span><small>{{ duration(getStep(block.key)) }}</small></summary>
             <div class="trace-body">
               <template v-if="block.key === 'context'">
-                <div v-if="getStep('context').before_tokens != null">
-                  <p>历史 token · {{ count(getStep('context').before_tokens) }} → {{ count(getStep('context').after_tokens) }}</p>
-                  <p>保留 {{ count(getStep('context').retained_turns) }} 轮完整问答</p>
-                  <p v-if="['compressed', 'fallback'].includes(getStep('context').compression_status ?? getStep('context').status)">{{ (getStep('context').compression_status ?? getStep('context').status) === 'compressed' ? '已生成新摘要' : '本轮使用压缩回退' }}</p>
+                <div v-if="context.before_tokens != null">
+                  <p>历史 token · {{ count(context.before_tokens) }} → {{ count(context.after_tokens) }}</p>
+                  <p>保留 {{ count(context.retained_turns) }} 轮完整问答</p>
+                  <p v-if="compression_status === 'compressed'">{{ trace_method === 'mem0' ? '已使用 Mem0 压缩历史' : '已更新滚动摘要' }}</p>
+                  <p v-if="compression_status === 'fallback'">本轮使用压缩回退</p>
+                  <p v-if="context.warning">{{ context.warning }}</p>
+                  <p v-if="context.summary_truncated">摘要按预算裁剪了部分要点。</p>
+                  <template v-if="trace_method === 'mem0' && context.mem0">
+                    <p v-if="context.mem0.written != null">写入记忆 {{ count(context.mem0.written) }} 条<span v-if="context.mem0.write_ms != null"> · {{ duration({ elapsed_ms: context.mem0.write_ms }) }}</span></p>
+                    <p v-if="context.mem0.recalled != null">召回记忆 {{ count(context.mem0.recalled) }} 条<span v-if="context.mem0.search_ms != null"> · {{ duration({ elapsed_ms: context.mem0.search_ms }) }}</span></p>
+                    <p v-if="context.mem0.embedding_tokens_estimate != null">向量化估算 {{ count(context.mem0.embedding_tokens_estimate) }} token</p>
+                  </template>
                 </div>
                 <p v-else>{{ live ? '正在准备会话历史。' : '本轮使用当时的会话历史。' }}</p>
+              </template>
+              <template v-else-if="block.key === 'route'">
+                <p>{{ route ? routeName(route) : '正在判定问答路径。' }}</p>
               </template>
               <template v-else-if="block.key === 'rewrite'">
                 <p><strong>原问题</strong> {{ original || '—' }}</p>
@@ -184,19 +256,13 @@ function reset() {
                 <p v-if="getStep('rewrite').warning">{{ getStep('rewrite').warning }}</p>
               </template>
               <template v-else-if="block.key === 'retrieve'">
-                <p>召回 {{ count(getStep('retrieve').count ?? retrieved.length) }} 条 · 引用 {{ citations.length }} 条</p>
-                <ul v-if="retrieved.length" class="trace-sources">
-                  <li v-for="(item, position) in retrieved" :key="position">
-                    <button class="button source-button" type="button" @click="emit('citation', item)">
-                      <span>{{ documentName(item) }}<small v-if="location(item)">{{ location(item) }}</small></span>
-                      <span v-if="item.cited" class="badge good">已引用</span>
-                      <span v-else-if="typeof item.score === 'number'" class="mono">{{ item.score.toFixed(3) }}</span>
-                    </button>
-                  </li>
-                </ul>
+                <p v-if="live && !retrieved">等待检索结果。</p>
+                <p v-else>召回 {{ count(retrieved?.length ?? 0) }} 条<span v-if="!live"> · 引用 {{ citations.length }} 条</span></p>
+                <button v-if="retrieved || (!live && route === 'knowledge')" class="button compact retrieval-link" type="button" @click="emit('panel', 'retrieval')">查看召回片段</button>
               </template>
               <template v-else>
                 <p v-if="live">正在接收回答…</p>
+                <p v-else-if="route === 'chat'">已生成普通回答。</p>
                 <p v-else-if="!citations.length">本轮无文档引用。</p>
                 <ul v-else class="trace-sources">
                   <li v-for="item in citations" :key="item.number">
@@ -216,8 +282,31 @@ function reset() {
         </template>
       </template>
 
+      <template v-else-if="panel === 'retrieval'">
+        <div class="panel-line">
+          <span class="panel-muted">共 {{ count(retrieved?.length ?? 0) }} 条<span v-if="!live"> · 回答引用 {{ count(citations.length) }} 条</span></span>
+          <button class="button quiet compact" type="button" @click="emit('panel', 'trace')">查看 RAG 过程</button>
+        </div>
+        <p v-if="!retrieved?.length" class="panel-muted">{{ live && !retrieved ? '等待检索结果。' : '本轮未召回任何文档片段。' }}</p>
+        <ol v-else class="retrieval-list">
+          <li v-for="(item, index) in retrieved" :key="item.chunk_id ?? index" class="retrieval-card">
+            <div class="panel-line">
+              <h3>{{ documentName(item) }}</h3>
+              <span class="badge" :class="{ good: !live && wasCited(item) }">{{ live ? '引用待确认' : wasCited(item) ? '已引用' : '未引用' }}</span>
+            </div>
+            <div class="retrieval-meta panel-muted">
+              <span>召回顺序 {{ index + 1 }}</span>
+              <span v-if="item.version_number != null">版本 {{ item.version_number }}</span>
+              <span v-if="chunkLocation(item)">{{ chunkLocation(item) }}</span>
+              <span v-if="Number.isFinite(item.score)">相似度 <b class="mono">{{ item.score.toFixed(3) }}</b></span>
+            </div>
+            <blockquote class="source-text">{{ item.text || item.content || '暂无保存的片段原文。' }}</blockquote>
+          </li>
+        </ol>
+      </template>
+
       <template v-else-if="panel === 'settings'">
-        <div class="panel-line"><span class="panel-muted">应用于本会话的后续提问</span><button class="button compact" type="button" @click="emit('panel', 'mem0')">Mem0 预留</button></div>
+        <p class="panel-muted">应用于本会话的后续提问</p>
         <form class="settings-form" @submit.prevent="submit" @input="settingsSaved = false; settingsError = ''">
           <fieldset>
             <legend>知识检索</legend>
@@ -225,7 +314,7 @@ function reset() {
             <label class="check-field"><input v-model="settings.rewrite" type="checkbox">启用追问改写</label>
           </fieldset>
           <fieldset>
-            <legend>滚动摘要</legend>
+            <legend>{{ method_name(method) }}</legend>
             <div class="budget" aria-hidden="true"><i :style="{ width: budgetFill + '%' }"></i><b :style="{ left: budgetTarget + '%' }"></b></div>
             <p class="panel-muted">当前历史 {{ count(memory?.history_tokens ?? 0) }} token</p>
             <div class="settings-grid">
@@ -248,7 +337,7 @@ function reset() {
           </div>
           <p v-if="location(citation)" class="panel-muted">{{ location(citation) }}</p>
           <blockquote class="source-text">{{ citation.text || citation.content || '暂无原文片段。' }}</blockquote>
-          <button v-if="citationBack" class="button" type="button" @click="emit('panel', citationBack)">返回 RAG 过程</button>
+          <button v-if="citationBack" class="button" type="button" @click="emit('panel', citationBack)">返回回答过程</button>
         </section>
       </template>
 
@@ -278,18 +367,6 @@ function reset() {
         </template>
       </template>
 
-      <template v-else-if="panel === 'mem0'">
-        <section class="panel-section">
-          <div class="panel-line"><h3>会话记忆对照</h3><span class="badge warning">未接入</span></div>
-          <p class="panel-muted">当前问答使用滚动摘要。</p>
-          <ol class="mem0-flow">
-            <li><strong>召回会话记忆</strong><small>未执行</small></li>
-            <li><strong>筛选并注入有效条件</strong><small>未执行</small></li>
-            <li><strong>改写问题与检索文档</strong><small>未执行</small></li>
-          </ol>
-          <div class="settings-actions"><button class="button" type="button" @click="emit('panel', 'trace')">查看 RAG 过程</button><button class="button" type="button" @click="emit('panel', 'settings')">返回会话参数</button></div>
-        </section>
-      </template>
     </div>
   </aside>
 </template>

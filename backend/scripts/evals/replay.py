@@ -1,0 +1,193 @@
+"""固定历史和文档证据，比较各策略向模型提供的上下文。"""
+
+import asyncio
+from contextlib import aclosing
+from dataclasses import replace
+from time import perf_counter
+
+from app.ai.agents.chat_agent import service as qa
+from app.ai.prompts.qa import answer_prompt, chat_prompt
+from app.ai.rag.generation.evidence import answer_citations, answer_input
+from app.ai.llm.providers import dashscope as model
+from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history, prepare_history
+from app.ai.rag.ingestion.parsing import parse_document
+from app.modules.conversation.schemas import AskParams
+
+from .dataset import Case, Golden, Turn, expand
+from .scoring import score
+
+skip_usage = {"input_tokens": 0, "output_tokens": 0}
+unknown_usage = {"input_tokens": None, "output_tokens": None}
+
+
+def ms(started: float) -> float:
+    return round((perf_counter() - started) * 1000, 2)
+
+
+def _messages(history: tuple[HistoryMessage, ...]) -> list[dict[str, str]]:
+    return [{"role": message.role, "content": message.content} for message in history]
+
+
+def _uncovered(history: tuple[HistoryMessage, ...], state: MemoryState) -> tuple[HistoryMessage, ...]:
+    return tuple(message for message in history if message.id > (state.covered_message_id or 0))
+
+
+def _raw_window(prepared, available: tuple[HistoryMessage, ...]) -> list[dict[str, str]]:
+    ids = prepared.trace.get("retained_message_ids")
+    if ids is not None:
+        return prepared.messages[-len(ids):] if ids else []
+    wanted = [message for message in available if message.id > (prepared.memory.covered_message_id or 0)]
+    return _messages(tuple(wanted))
+
+
+def _chunks(golden: Golden, active: list[str]) -> list[dict]:
+    chunks = []
+    for key in active:
+        document = golden.documents[key]
+        parsed = parse_document(document.file, document.text.encode("utf-8"))
+        for chunk in parsed.chunks:
+            chunks.append({
+                "number": len(chunks) + 1, "file_name": document.file, "text": chunk.text,
+                "page": chunk.page, "section": chunk.section,
+            })
+    return chunks
+
+
+async def _model_answer(turn: Turn, route: str, history: list[dict], chunks: list[dict]) -> dict:
+    started = perf_counter()
+    if route == "knowledge" and not chunks:
+        answer = "当前知识库没有检索到能回答这个问题的资料。需要包含相关信息的文档才能确认。"
+        return {"answer": answer, "answer_usage": dict(skip_usage), "ttft_ms": 0.0}
+    current = turn.user if route == "chat" else answer_input(turn.user, turn.user, chunks)
+    prompt = chat_prompt if route == "chat" else answer_prompt
+    pieces = []
+    usage = dict(unknown_usage)
+    ttft = None
+    async with aclosing(model.stream(qa._messages(prompt, history, current))) as stream:
+        async for part in stream:
+            for key in usage:
+                count = getattr(part, key)
+                if count is not None:
+                    usage[key] = (usage[key] or 0) + count
+            if part.text:
+                if ttft is None:
+                    ttft = ms(started)
+                pieces.append(part.text)
+    answer = "".join(pieces)
+    if not answer.strip():
+        raise RuntimeError("模型未返回有效回答")
+    return {"answer": answer, "answer_usage": usage, "ttft_ms": ttft}
+
+
+async def _compare_answer(
+    golden: Golden, turn: Turn, chunks: list[dict], history: list[dict], context_ms: float,
+) -> dict:
+    if turn.check is None:
+        return {"status": "fixture_history", "answer_usage": None, "ttft_ms": None}
+    check = turn.check
+    started = perf_counter()
+    try:
+        result = await _model_answer(turn, check.route, history, chunks)
+    except Exception as exc:
+        return {"status": "error", "error": str(exc) or type(exc).__name__,
+                "answer_usage": dict(unknown_usage), "ttft_ms": None,
+                "elapsed_ms": round(context_ms + ms(started), 2)}
+    citations = answer_citations(result["answer"], [dict(chunk) for chunk in chunks]) if check.route == "knowledge" else []
+    first = result["ttft_ms"]
+    return {
+        **result, "status": "done", "route": check.route, "citations": citations,
+        "ttft_ms": round(context_ms + first, 2) if first is not None else None,
+        "elapsed_ms": round(context_ms + ms(started), 2),
+        "score": score(check, result["answer"], check.route, citations, golden.documents),
+    }
+
+
+async def _conversation(
+    golden: Golden, case: Case, turns: list[Turn], scope: str, strategies: list[str],
+    emit, trial: int, *, control: bool = False,
+) -> None:
+    params = AskParams()
+    full: tuple[HistoryMessage, ...] = ()
+    states = {name: MemoryState() for name in ("rolling", "mem0")}
+    active = list(case.documents)
+    chunks = _chunks(golden, active)
+    needs_rolling = bool({"rolling", "recent", "mem0"}.intersection(strategies))
+    for index, turn in enumerate(turns, 1):
+        if swap := turn.replace_before:
+            active[active.index(swap.previous)] = swap.current
+            chunks = _chunks(golden, active)
+
+        prepared = {}
+        contexts = {}
+        if needs_rolling:
+            rolling_input = _uncovered(full, states["rolling"])
+            started = perf_counter()
+            rolling = await prepare_history(rolling_input, states["rolling"], params, current_question=turn.user)
+            contexts["rolling"] = ms(started)
+            prepared["rolling"] = rolling
+        if "mem0" in strategies:
+            from app.ai.memory.long_term.compression import prepare_mem0
+
+            matched = rolling.trace.get("retained_message_ids") if rolling.trace.get("status") == "compressed" else None
+            started = perf_counter()
+            prepared["mem0"] = await prepare_mem0(
+                _uncovered(full, states["mem0"]), states["mem0"], params,
+                current_question=turn.user, scope=scope,
+                matched_window=tuple(matched) if matched is not None else None,
+            )
+            contexts["mem0"] = ms(started)
+
+        output = {}
+        for name in strategies:
+            item = prepared.get(name)
+            if item:
+                history = item.messages
+            elif name == "recent":
+                history = _raw_window(rolling, rolling_input)
+            else:
+                history = _messages(full)
+            output[name] = (history, item, asyncio.create_task(_compare_answer(
+                golden, turn, chunks, history, contexts.get(name, 0.0),
+            )))
+        for name, (history, item, task) in output.items():
+            result = await task
+            if item and result["status"] != "error":
+                states[name] = item.memory
+            emit({
+                "mode": "replay", "case": case.id, "trial": trial, "strategy": name, "turn": index,
+                "check": turn.check.id if turn.check else None, "critical": bool(turn.check and turn.check.critical),
+                "early": bool(turn.check and turn.check.early), "control": control,
+                "context_status": item.trace["status"] if item else "baseline",
+                "context_ms": contexts.get(name, 0.0),
+                "context_trace": item.trace if item else {},
+                "history_tokens_estimate": sum(model.token_count(message["content"]) for message in history),
+                "summary_usage": item.usage if item else dict(skip_usage), "route_usage": dict(skip_usage),
+                "memory_usage": item.trace.get("memory_usage") if item else None,
+                "embedding_input_tokens_estimate": 0,
+                **result,
+            })
+        if needs_rolling and "rolling" not in strategies:
+            states["rolling"] = rolling.memory
+        full += (HistoryMessage(index * 2 - 1, "user", turn.user),
+                 HistoryMessage(index * 2, "assistant", turn.assistant))
+        for name, state in states.items():
+            if name in strategies or name == "rolling" and needs_rolling:
+                recent = _uncovered(full, state)
+                states[name] = replace(state, history_tokens=count_history(recent, state.summary))
+
+
+async def run_replay(
+    golden: Golden, cases: list[Case], strategies: list[str], repeats: int, jobs: int, run_id: str, emit,
+) -> None:
+    gate = asyncio.Semaphore(jobs)
+
+    async def run(case: Case, trial: int) -> None:
+        async with gate:
+            scope = f"eval:{run_id}:{trial}:{case.id}"
+            if case.other_session:
+                control = expand(case.other_session, golden.padding_text)
+                await _conversation(golden, case, control, scope + ":control", strategies, emit, trial, control=True)
+            turns = expand(case.turns, golden.padding_text)
+            await _conversation(golden, case, turns, scope, strategies, emit, trial)
+
+    await asyncio.gather(*(run(case, trial) for trial in range(1, repeats + 1) for case in cases))

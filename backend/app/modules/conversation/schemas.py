@@ -1,6 +1,6 @@
 """会话管理与单轮问答的请求参数。"""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
@@ -10,6 +10,7 @@ question_text = Annotated[str, StringConstraints(strip_whitespace=True, min_leng
 
 class ConversationCreate(BaseModel):
     title: title_text | None = None
+    compression_method: Literal["rolling", "mem0"] = "rolling"
 
 
 class ConversationUpdate(BaseModel):

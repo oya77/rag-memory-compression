@@ -45,5 +45,12 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unknown(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("未知服务错误 {} {}", request.method, request.url.path)
-        return JSONResponse(status_code=500, content=_body(500, "服务暂时不可用"))
+        request_id = getattr(request.state, "request_id", "")
+        logger.bind(request_id=request_id).opt(exception=exc).error(
+            "未知服务错误 {} {}", request.method, request.url.path,
+        )
+        return JSONResponse(
+            status_code=500,
+            content=_body(500, "服务暂时不可用"),
+            headers={"X-Request-ID": request_id} if request_id else None,
+        )

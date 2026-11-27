@@ -4,7 +4,7 @@ import { api } from './api.js'
 import chat from './chat.vue'
 import documents from './documents.vue'
 import inspector from './inspector.vue'
-import { documentName } from './formats.js'
+import { documentName, documentState, method_name } from './formats.js'
 import { useWorkbench } from './use-workbench.js'
 
 const {
@@ -15,6 +15,7 @@ const {
 } = useWorkbench()
 
 const view = ref('chat')
+const chatview = ref(null)
 const panel = ref('')
 const navOpen = ref(false)
 const archiveView = ref(false)
@@ -26,14 +27,17 @@ const dialog = ref(null)
 const action = ref(null)
 const nameField = ref(null)
 const name = ref('')
+const method = ref('rolling')
 const actionBusy = ref(false)
 const actionError = ref('')
 let previewRequest = 0
 
 const visibleSessions = computed(() => sessions.value.filter(item => Boolean(item.archived) === archiveView.value))
 const selectedSession = computed(() => sessions.value.find(item => item.id === sessionId.value))
-const readyCount = computed(() => files.value.filter(item => item.status === 'ready' || item.current_version?.status === 'ready').length)
+const readyCount = computed(() => files.value.filter(item => documentState(item) === 'ready').length)
 const readonly = computed(() => libraryId.value == null || Boolean(library.value?.archived))
+const chatIssue = computed(() => errors.libraries || (!conversation.value && errors.sessions) || chatError.value)
+const chatRetryLabel = computed(() => errors.libraries ? '重连服务' : !conversation.value && errors.sessions ? '重试加载会话列表' : '刷新会话')
 const latestTrace = computed(() => {
   const messages = conversation.value?.messages ?? []
   const index = messages.findLastIndex(message => message.role === 'assistant' && message.run)
@@ -97,6 +101,11 @@ function openTrace(trace) {
   panel.value = 'trace'
 }
 
+function openRetrieval(trace) {
+  selectedTrace.value = trace
+  panel.value = 'retrieval'
+}
+
 function openCitation(citation) {
   citationBack.value = panel.value === 'trace' ? 'trace' : ''
   selectedCitation.value = citation
@@ -109,14 +118,34 @@ function openSession(id) {
   if (id !== sessionId.value || !conversation.value) selectSession(id)
 }
 
+async function jump(id) {
+  const session = sessionId.value
+  if (!conversation.value?.messages?.some(message => message.id === id)) return
+  if (window.matchMedia('(max-width: 1029px)').matches) closePanel()
+  await nextTick()
+  if (session === sessionId.value) chatview.value?.jump(id)
+}
+
+function refreshChat() {
+  if (errors.libraries || !library.value) return loadLibraries()
+  if (!conversation.value && errors.sessions) return loadSessions(libraryId.value, true)
+  return loadConversation()
+}
+
 async function openAction(kind, item = null) {
   action.value = { kind, item }
   name.value = item?.name || item?.title || ''
+  method.value = 'rolling'
   actionError.value = ''
   dialog.value.showModal()
   await nextTick()
   nameField.value?.focus()
   nameField.value?.select()
+}
+
+function confirmRemove(id) {
+  const item = files.value.find(item => item.id === id)
+  if (item) return openAction('documentRemove', item)
 }
 
 const actionTitle = computed(() => ({
@@ -147,7 +176,7 @@ async function runAction(operation = 'save') {
     } else if (kind === 'libraryEdit') {
       await updateLibrary(item.id, operation === 'archive' ? { archived: !item.archived } : { name: value })
     } else if (kind === 'sessionCreate') {
-      await createSession(value || null)
+      await createSession(value || null, method.value)
       showView('chat')
       navOpen.value = false
     } else if (kind === 'sessionEdit') {
@@ -242,26 +271,33 @@ async function retry(id) {
 
     <nav class="toolbar" aria-label="工作台" :class="{ 'chat-toolbar': view === 'chat' }">
       <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">问答</button>
-      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">文档 <small v-if="library">{{ files.length }}</small></button>
+      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">文档</button>
     </nav>
 
     <main class="workspace">
       <chat
         v-if="view === 'chat'"
+        ref="chatview"
         :conversation="conversation"
         :knowledge-base="library"
+        :ready-count="readyCount"
+        :documents-loading="loading.documents"
+        :documents-error="errors.documents"
         :params="params"
         :stream="stream"
         :loading="loading.libraries || (loading.sessions && !conversation) || loading.conversation"
-        :error="chatError || errors.libraries"
+        :error="chatIssue"
+        :retry-label="chatRetryLabel"
         :busy="Boolean(stream)"
         @ask="ask"
         @memory="selectedTrace = null; panel = 'memory'"
         @params="panel = 'settings'"
         @trace="openTrace"
+        @retrieval="openRetrieval"
         @citation="openCitation"
+        @documents="showView('documents')"
         @create="openAction(library ? 'sessionCreate' : 'libraryCreate')"
-        @refresh="library ? loadConversation() : loadLibraries()"
+        @refresh="refreshChat"
       />
       <documents
         v-else
@@ -277,7 +313,7 @@ async function retry(id) {
         @upload="upload"
         @preview="openDocument"
         @replace="replace"
-        @remove="id => openAction('documentRemove', files.find(item => item.id === id))"
+        @remove="confirmRemove"
         @retry="retry"
         @refresh="documentFeedback = ''; library ? loadDocuments() : loadLibraries()"
       />
@@ -300,6 +336,7 @@ async function retry(id) {
       @panel="panel = $event"
       @apply-params="saveParams"
       @citation="openCitation"
+      @jump="jump"
       @retry-preview="openDocument(preview.id)"
     />
 
@@ -311,11 +348,19 @@ async function retry(id) {
           <h2 id="action-title">{{ actionTitle }}</h2>
           <button class="button icon quiet" type="button" aria-label="关闭" :disabled="actionBusy" @click="dialog.close()">×</button>
         </div>
-        <p v-if="action.kind === 'documentRemove'">移出「{{ documentName(action.item) }}」后，新问题将从当前知识库中检索其他可用文档。历史引用仍可查看。</p>
+        <p v-if="action.kind === 'documentRemove'">移出「{{ documentName(action.item) }}」后，新问题将从当前知识库中检索其他可用文档。<template v-if="action.item.latest_version?.status === 'processing'">正在进行的索引任务将取消。</template>历史引用仍可查看。</p>
         <label v-else class="form-field">
           {{ actionLibrary ? '知识库名称' : '会话名称' }}
           <input ref="nameField" v-model="name" maxlength="120" :required="action.kind !== 'sessionCreate'" autocomplete="off" :placeholder="action.kind === 'sessionCreate' ? '留空时使用首个问题作为标题' : ''" :disabled="actionBusy">
         </label>
+        <label v-if="action.kind === 'sessionCreate'" class="form-field">
+          记忆策略
+          <select v-model="method" :disabled="actionBusy">
+            <option value="rolling">滚动摘要</option>
+            <option value="mem0">Mem0</option>
+          </select>
+        </label>
+        <p v-else-if="action.kind === 'sessionEdit'" class="panel-muted">记忆策略 · {{ method_name(action.item.compression_method) }}</p>
         <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
         <div class="dialog-actions">
           <button v-if="actionEdit" class="button" type="button" :disabled="actionBusy || (!actionLibrary && library?.archived)" @click="runAction('archive')">{{ action.item.archived ? '恢复' : '归档' }}{{ actionLibrary ? '知识库' : '会话' }}</button>

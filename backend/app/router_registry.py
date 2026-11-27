@@ -2,9 +2,9 @@
 
 from fastapi import FastAPI
 
+from app.ai.agents.chat_agent.router import router as qa_router
 from app.modules.conversation.router import router as conversation_router
 from app.modules.knowledge.router import router as knowledge_router
-from app.qa.router import router as qa_router
 
 
 def register_routers(app: FastAPI) -> None:

@@ -18,6 +18,7 @@ class Conversation(BaseRecord):
     title: Mapped[str] = mapped_column(String(120))
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
     auto_title: Mapped[bool] = mapped_column(Boolean, default=True)
+    compression_method: Mapped[str] = mapped_column(String(16), default="rolling", server_default="rolling")
     activity_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(beijing))
     revision: Mapped[int] = mapped_column(default=0)
 
@@ -42,6 +43,8 @@ class ConversationMemory(BaseRecord):
     id: Mapped[int] = mapped_column(primary_key=True)
     conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id"), unique=True)
     summary: Mapped[str] = mapped_column(Text, default="")
+    summary_items: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
+    mem0_records: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
     covered_message_id: Mapped[int | None] = mapped_column(ForeignKey("messages.id"))
     before_tokens: Mapped[int] = mapped_column(default=0)
     after_tokens: Mapped[int] = mapped_column(default=0)

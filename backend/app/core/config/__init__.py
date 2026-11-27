@@ -24,6 +24,11 @@ def data_dir() -> Path:
     return (root / path).resolve()
 
 
+def log_dir() -> Path:
+    """日志目录相对后端根目录解析。"""
+    return (root / (get("LOG_DIR") or "logs")).resolve()
+
+
 def provider_key() -> str:
     """生命周期：调用。外部配置文件只读取百炼密钥字段。"""
     key = (get("DASHSCOPE_API_KEY") or "").strip()

@@ -5,7 +5,21 @@ pytest-cache-files-*/
 node_modules/
 dist/
 data/
+!/backend/data/
+/backend/data/*
+!/backend/data/uploads/
+!/backend/data/knowledge/
+!/backend/data/datasets/
+/backend/data/uploads/*
+/backend/data/knowledge/*
+/backend/data/datasets/*
+!/backend/data/uploads/.gitkeep
+!/backend/data/knowledge/.gitkeep
+!/backend/data/datasets/golden.json
 logs/
+!/backend/logs/
+/backend/logs/*
+!/backend/logs/.gitkeep
 *.log
 *.db
 *.db-shm
@@ -14,3 +28,4 @@ logs/
 .env.*
 !.env.example
 /.codex/config.toml
+/.local/
