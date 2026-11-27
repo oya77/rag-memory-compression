@@ -1,0 +1,244 @@
+"""管理会话，保存问答快照和滚动摘要。"""
+
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime
+
+from sqlalchemy import case, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database.mixins import beijing
+from app.core.database.repository import RecordRepository
+from app.core.database.transaction import transactional
+from app.core.exceptions.errors import BusinessError
+from app.modules.conversation.memory import HistoryMessage, MemoryState, count_history
+from app.modules.conversation.models import Conversation, ConversationMemory, Message, QaRun
+from app.modules.conversation.schemas import ConversationCreate, ConversationUpdate
+from app.modules.knowledge import service as knowledge
+
+active_asks: set[int] = set()
+
+
+@dataclass(frozen=True)
+class AskContext:
+    conversation_id: int
+    knowledge_base_id: int
+    revision: int
+    messages: tuple[HistoryMessage, ...]
+    memory: MemoryState
+
+
+@asynccontextmanager
+async def ask_guard(conversation_id: int):
+    # 进程内及早拒绝重复请求。完成时还会检查数据库版本，覆盖多 worker 场景。
+    if conversation_id in active_asks:
+        raise BusinessError(409, "该会话正在回答上一条问题，请稍后再提问")
+    active_asks.add(conversation_id)
+    try:
+        yield
+    finally:
+        active_asks.remove(conversation_id)
+
+
+def _time(value: datetime) -> datetime:
+    # SQLite 读回的时间缺少时区，共享时间字段存的是北京时间。
+    return value.replace(tzinfo=beijing) if value.tzinfo is None else value
+
+
+def _conversation_view(row: Conversation) -> dict:
+    return {
+        "id": row.id, "knowledge_base_id": row.knowledge_base_id, "title": row.title,
+        "archived": row.archived, "created_at": _time(row.created_at), "updated_at": _time(row.updated_at),
+    }
+
+
+def _message_view(row: Message, run: QaRun | None = None, *, citations: list[dict] | None = None) -> dict:
+    return {
+        "id": row.id, "role": row.role, "content": row.content, "created_at": _time(row.created_at),
+        "citations": row.citations if citations is None else citations,
+        "run": None if run is None else {
+            "id": run.id, "params": run.params, "rewritten_question": run.rewritten_question,
+            "trace": run.trace, "tokens": run.tokens,
+        },
+    }
+
+
+async def _get_conversation(db: AsyncSession, conversation_id: int) -> Conversation:
+    row = await RecordRepository(db, Conversation).get(conversation_id)
+    if row is None:
+        raise BusinessError(404, "会话不存在")
+    return row
+
+
+async def _open_base(db: AsyncSession, kb_id: int) -> None:
+    kb = await knowledge.get_knowledge_base(db, kb_id)
+    if kb.archived:
+        raise BusinessError(409, "知识库已归档，请恢复后继续操作")
+
+
+async def _get_memory(db: AsyncSession, conversation_id: int) -> ConversationMemory | None:
+    memory = RecordRepository(db, ConversationMemory)
+    return await db.scalar(memory.query(ConversationMemory.conversation_id == conversation_id))
+
+
+def _memory_state(row: ConversationMemory | None) -> MemoryState:
+    if row is None:
+        return MemoryState()
+    return MemoryState(
+        summary=row.summary, covered_message_id=row.covered_message_id,
+        before_tokens=row.before_tokens, after_tokens=row.after_tokens,
+        retained_turns=row.retained_turns, compressions=row.compressions, history_tokens=row.history_tokens,
+    )
+
+
+async def list_conversations(db: AsyncSession, kb_id: int, archived: bool | None = None) -> list[dict]:
+    await knowledge.get_knowledge_base(db, kb_id)
+    repo = RecordRepository(db, Conversation)
+    query = repo.query(Conversation.knowledge_base_id == kb_id)
+    if archived is not None:
+        query = query.where(Conversation.archived.is_(archived))
+    rows = await db.scalars(query.order_by(Conversation.activity_at.desc(), Conversation.id.desc()))
+    return [_conversation_view(row) for row in rows]
+
+
+@transactional(channel="qa")
+async def create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate) -> dict:
+    await _open_base(db, kb_id)
+    row = await RecordRepository(db, Conversation).add(Conversation(
+        knowledge_base_id=kb_id, title=payload.title or "新会话", auto_title=payload.title is None,
+    ))
+    db.add(ConversationMemory(conversation_id=row.id))
+    return {**_conversation_view(row), "messages": [], "memory": asdict(MemoryState())}
+
+
+async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
+    row = await _get_conversation(db, conversation_id)
+    memory = await _get_memory(db, conversation_id)
+    result = await db.execute(
+        select(Message, QaRun)
+        .outerjoin(QaRun, (QaRun.message_id == Message.id) & QaRun.is_deleted.is_(False))
+        .where(Message.conversation_id == row.id, Message.is_deleted.is_(False))
+        .order_by(Message.id)
+    )
+    messages = result.all()
+    snapshots = [citation for message, _ in messages for citation in message.citations]
+    statuses = await knowledge.citation_statuses(db, snapshots) if snapshots else []
+    offset = 0
+    views = []
+    for message, run in messages:
+        end = offset + len(message.citations)
+        views.append(_message_view(message, run, citations=statuses[offset:end]))
+        offset = end
+    return {**_conversation_view(row), "messages": views, "memory": asdict(_memory_state(memory))}
+
+
+@transactional(channel="qa")
+async def update_conversation(db: AsyncSession, conversation_id: int, payload: ConversationUpdate) -> dict:
+    changes = {}
+    if payload.title is not None:
+        changes.update(title=payload.title, auto_title=False)
+    if payload.archived is not None:
+        changes.update(
+            archived=payload.archived,
+            revision=case(
+                (Conversation.archived != payload.archived, Conversation.revision + 1),
+                else_=Conversation.revision,
+            ),
+        )
+    result = await db.execute(
+        update(Conversation)
+        .where(Conversation.id == conversation_id, Conversation.is_deleted.is_(False))
+        .values(**changes)
+        .returning(Conversation.knowledge_base_id)
+    )
+    kb_id = result.scalar_one_or_none()
+    if kb_id is None:
+        raise BusinessError(404, "会话不存在")
+    await _open_base(db, kb_id)
+    return await get_conversation(db, conversation_id)
+
+
+async def get_ask_context(db: AsyncSession, conversation_id: int) -> AskContext:
+    # 只在读取时持有连接，模型调用期间不占用数据库事务。
+    async with db.begin():
+        row = await _get_conversation(db, conversation_id)
+        if row.archived:
+            raise BusinessError(409, "会话已归档，请恢复后继续提问")
+        await _open_base(db, row.knowledge_base_id)
+        state = _memory_state(await _get_memory(db, row.id))
+        messages = await db.execute(
+            select(Message.id, Message.role, Message.content)
+            .where(
+                Message.conversation_id == row.id,
+                Message.id > (state.covered_message_id or 0),
+                Message.is_deleted.is_(False),
+            )
+            .order_by(Message.id)
+        )
+        return AskContext(row.id, row.knowledge_base_id, row.revision, tuple(
+            HistoryMessage(*message) for message in messages
+        ), state)
+
+
+@transactional(channel="qa")
+async def save_answer(
+    db: AsyncSession,
+    context: AskContext,
+    *,
+    question: str,
+    answer: str,
+    citations: list[dict],
+    params: dict,
+    rewritten_question: str,
+    trace: dict,
+    tokens: dict,
+    memory: MemoryState,
+) -> dict:
+    recent = tuple(message for message in context.messages if message.id > (memory.covered_message_id or 0))
+    added = (HistoryMessage(0, "user", question), HistoryMessage(0, "assistant", answer))
+    state = asdict(memory)
+    state["history_tokens"] = count_history(recent + added, memory.summary)
+    first_title = " ".join(question.split())[:32]
+    result = await db.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == context.conversation_id,
+            Conversation.revision == context.revision,
+            Conversation.archived.is_(False),
+            Conversation.is_deleted.is_(False),
+        )
+        .values(
+            revision=Conversation.revision + 1,
+            title=case((Conversation.auto_title.is_(True), first_title), else_=Conversation.title),
+            auto_title=False,
+            activity_at=datetime.now(beijing),
+        )
+    )
+    if not result.rowcount:
+        raise BusinessError(409, "会话在回答期间已更新，请重新提问")
+    await _open_base(db, context.knowledge_base_id)
+
+    user_message = Message(conversation_id=context.conversation_id, role="user", content=question)
+    message = Message(conversation_id=context.conversation_id, role="assistant", content=answer, citations=citations)
+    db.add_all((user_message, message))
+    await db.flush()
+    run = QaRun(
+        message_id=message.id, params=params, rewritten_question=rewritten_question,
+        trace=trace, tokens=tokens,
+    )
+    db.add(run)
+
+    saved_memory = await _get_memory(db, context.conversation_id)
+    if saved_memory is None:
+        db.add(ConversationMemory(conversation_id=context.conversation_id, **state))
+    else:
+        for name, value in state.items():
+            setattr(saved_memory, name, value)
+    await db.flush()
+    current_citations = await knowledge.citation_statuses(db, citations) if citations else []
+    return {
+        "conversation_id": context.conversation_id,
+        "user_message": _message_view(user_message),
+        "message": _message_view(message, run, citations=current_citations),
+        "memory": state,
+    }
