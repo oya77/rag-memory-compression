@@ -3,6 +3,8 @@
 from collections import Counter, defaultdict
 from math import ceil
 
+from .provenance import answer_checks, reload_check
+
 llm_fields = ("summary_usage", "route_usage", "answer_usage")
 
 
@@ -107,6 +109,33 @@ def _input_saving(paired: dict, eligible: set[tuple], name: str, cases: dict[str
     return {"pairs": len(comparison), "eligible": len(eligible), "input_saving": saving}
 
 
+def _provenance(rows: list[dict], repeats: int) -> dict:
+    phases = (*answer_checks, reload_check)
+    expected = {(trial, phase) for trial in range(1, repeats + 1) for phase in phases}
+    findings = {}
+    for row in rows:
+        phase = row.get("check")
+        if row["case"] != "budget_changes" or phase not in phases:
+            continue
+        audit = row.get("provenance_reload" if phase == reload_check else "provenance")
+        if audit and audit.get("phase") == phase:
+            findings[(row["trial"], phase)] = audit
+    counts = Counter(result["status"] for result in findings.values())
+    failures = [
+        {"trial": trial, "phase": phase, "reason": result.get("reason"),
+         "checks": [{"field": check.get("field"), "reason": check.get("reason")}
+                     for check in result.get("checks", []) if check["status"] == "failed"]}
+        for (trial, phase), result in sorted(findings.items()) if result["status"] == "failed"
+    ]
+    status = "failed" if failures else "pending"
+    if expected and expected == findings.keys() and counts["passed"] == len(expected):
+        status = "passed"
+    return {"status": status, "expected": len(expected), "counts": {
+        **{name: counts[name] for name in ("passed", "failed", "pending")},
+        "missing": len(expected - findings.keys()),
+    }, "failures": failures}
+
+
 def aggregate(
     records: list[dict], strategies: list[str], cases: dict[str, int], mode: str, *,
     expected_turns: dict[str, list[str | None]] | None = None,
@@ -152,6 +181,8 @@ def aggregate(
                 "regular": {key: _latency(plain, key) for key in ("ttft_ms", "elapsed_ms")},
             },
         }
+        if mode == "e2e" and "budget_changes" in cases and name in ("rolling", "mem0"):
+            stats[name]["provenance"] = _provenance(rows, repeats or 0)
         sessions = defaultdict(list)
         for row in rows:
             if cases.get(row["case"], 0):
@@ -205,6 +236,9 @@ def aggregate(
             acceptance[f"{name}_critical"] = not (
                 stats[name]["critical_failures"] or stats[name]["control_failures"]
             ) if ready(name) else None
+            if (provenance := stats[name].get("provenance")) is not None:
+                result = provenance["status"]
+                acceptance[f"{name}_provenance"] = result == "passed" if ready(name) and result != "pending" else None
             acceptance[f"{name}_compressions"] = all(
                 paired.get(key, {}).get(name, {}).get("compressions", 0) >= cases[key[0]]
                 for key in compression_sessions
@@ -266,6 +300,13 @@ def markdown(summary: dict) -> str:
             amount = saving["input_saving"]
             percent = f"{amount:.1%}" if amount is not None else "未知"
             lines.append(f"- `{name}` 为 **{percent}**，可配对 {saving['pairs']}/{saving['eligible']}。")
+    sources = {name: info["provenance"] for name, info in summary["strategies"].items() if "provenance" in info}
+    if sources:
+        lines.extend(("", "## 蓝杉会话原话核对", ""))
+        for name, info in sources.items():
+            counts = info["counts"]
+            lines.append(f"- `{name}` 已通过 {counts['passed']}/{info['expected']}，失败 {counts['failed']}，"
+                         f"待核对 {counts['pending'] + counts['missing']}。原消息及引用 ID 见逐轮记录。")
     lines.extend(("", "## 验收指标", ""))
     gate_status = {True: "通过", False: "未通过", None: "待验收"}
     for key, passed in summary["acceptance"].items():

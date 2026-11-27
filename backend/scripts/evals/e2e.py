@@ -12,6 +12,7 @@ from time import perf_counter
 import httpx
 
 from .dataset import Case, Document, Golden, Turn, expand
+from .provenance import answer_checks, audit_answer, audit_reload, original_view, reload_check
 from .replay import ms, unknown_usage
 from .scoring import score
 
@@ -178,6 +179,8 @@ def _completed(done: dict, ttft: float, elapsed: float) -> dict:
         "answer_usage": tokens.get("answer", unknown_usage), "memory_usage": context.get("mem0"),
         "embedding_input_tokens_estimate": retrieval.get("embedding_input_tokens_estimate"),
         "retrieval": retrieval, "ttft_ms": ttft, "elapsed_ms": elapsed, "server_ms": done.get("complete_ms"),
+        "_memory": done.get("memory"),
+        "_saved_messages": [done["user_message"], message],
     }
 
 
@@ -195,6 +198,9 @@ async def _conversation(
 ) -> None:
     prior_error = None
     saved = 0
+    audit = case.id == "budget_changes" and strategy in ("rolling", "mem0") and not control
+    originals = []
+    persisted_memory = None
     try:
         conversation = await _request(client, "POST", f"/knowledge-bases/{kb_id}/conversations",
                                       json={"compression_method": "mem0" if strategy == "mem0" else "rolling"})
@@ -210,6 +216,10 @@ async def _conversation(
             if turn.restart_before:
                 client = await server.restart()
                 reopened = await _request(client, "GET", f"/conversations/{conversation_id}")
+                if audit and row["check"] == reload_check:
+                    row["provenance_reload"] = audit_reload(
+                        persisted_memory, reopened.get("memory"), originals, reopened["messages"],
+                    )
                 if len(reopened["messages"]) != saved:
                     raise RuntimeError("服务重开后会话原文数量不一致")
                 row["resumed_messages"] = len(reopened["messages"])
@@ -223,6 +233,16 @@ async def _conversation(
         except Exception as exc:
             prior_error = str(exc) or type(exc).__name__
             result = {"status": "error", "error": prior_error}
+        latest_memory = result.pop("_memory", None)
+        messages = result.pop("_saved_messages", [])
+        if audit:
+            if result["status"] == "done":
+                persisted_memory = latest_memory
+                originals.extend(original_view(message) for message in messages)
+            if row["check"] in answer_checks:
+                result["provenance"] = audit_answer(
+                    row["check"], latest_memory, originals, context_status=result.get("context_status"),
+                )
         if result["status"] == "done":
             saved += 2
             if turn.check:

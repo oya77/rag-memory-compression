@@ -143,3 +143,32 @@ def test_failed_setup_turn_blocks_acceptance_even_when_all_checks_pass():
     assert report["acceptance"]["mem0_quality"]
     assert report["acceptance"]["mem0_execution"] is False
     assert report["completion"]["status"] == "failed"
+
+
+def test_provenance_is_a_separate_e2e_gate_without_changing_answer_scores():
+    rows = [row for row in _rows() if not row["control"]]
+    checks = ["initial", "corrected", "resumed", "name_after_restart"]
+    for row in rows:
+        row["case"] = "budget_changes"
+        if row["turn"] == 1:
+            row["check"] = "initial"
+        elif row["turn"] == 2:
+            row["check"] = "corrected"
+        else:
+            row["check"] = "resumed"
+    rows.extend({**row, "turn": 4, "check": "name_after_restart"}
+                for row in rows[:] if row["check"] == "resumed")
+    for row in rows:
+        if row["strategy"] in ("rolling", "mem0"):
+            key = "provenance_reload" if row["check"] == "resumed" else "provenance"
+            row[key] = {"phase": row["check"], "status": "passed"}
+    fault = next(row for row in rows if row["strategy"] == "mem0" and row["check"] == "corrected")
+    fault["provenance"] = {"phase": "corrected", "status": "failed", "reason": "wrong_reference"}
+
+    report = aggregate(rows, names, {"budget_changes": 2}, "e2e", repeats=3, full_suite=True,
+                       expected_turns={"budget_changes": checks}, expected_controls={})
+
+    assert report["acceptance"]["mem0_quality"]
+    assert report["acceptance"]["rolling_provenance"]
+    assert report["acceptance"]["mem0_provenance"] is False
+    assert report["strategies"]["mem0"]["provenance"]["counts"]["failed"] == 1
