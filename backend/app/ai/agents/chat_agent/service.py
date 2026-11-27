@@ -14,6 +14,7 @@ from app.ai.llm.providers import dashscope as model
 from app.ai.memory.progress import Progress, begin, report
 from app.ai.memory.short_term import history as memory
 from app.ai.prompts.qa import answer_prompt, chat_prompt, route_prompt
+from app.ai.prompts.qa import compose_messages as _messages
 from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
 from app.core import config
 from app.core.exceptions.errors import BusinessError
@@ -59,10 +60,6 @@ def _usage(input_tokens: int | None = 0, output_tokens: int | None = 0) -> dict:
         "output_tokens": output_tokens,
         "total_tokens": _sum_usage([input_tokens, output_tokens]),
     }
-
-
-def _messages(prompt: str, history: list[dict[str, str]], current: str) -> list[dict[str, str]]:
-    return [{"role": "system", "content": prompt}, *history, {"role": "user", "content": current}]
 
 
 async def _route(

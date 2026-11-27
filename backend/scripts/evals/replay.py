@@ -10,8 +10,11 @@ from app.ai.prompts.qa import answer_prompt, chat_prompt
 from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
 from app.ai.llm.providers import dashscope as model
 from app.ai.memory.long_term import mem0_store
-from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history, prepare_history
+from app.ai.memory.short_term.history import (
+    HistoryMessage, MemoryState, PreparedHistory, count_history, model_messages, prepare_history,
+)
 from app.ai.rag.ingestion.parsing import parse_document
+from app.core.exceptions.errors import BusinessError
 from app.modules.conversation.schemas import AskParams
 
 from .dataset import Case, Golden, Turn, expand
@@ -51,6 +54,41 @@ def _with_recent(prepared, recent: list[dict[str, str]]) -> list[dict[str, str]]
     raw_count = len(prepared.trace["retained_message_ids"])
     memory_count = len(prepared.messages) - raw_count
     return [*prepared.messages[:memory_count], *recent]
+
+
+async def _extractive_history(
+    full: tuple[HistoryMessage, ...], state: MemoryState, reference: PreparedHistory,
+    recent: list[dict[str, str]], params: AskParams,
+) -> PreparedHistory:
+    triggered = reference.trace["status"] in {"compressed", "fallback"}
+    if triggered or state.compressions:
+        originals = full[len(full) - len(recent):]
+        raw = tuple(replace(item, content=row["content"]) for item, row in zip(originals, recent, strict=True))
+    else:
+        raw = full
+    older = full[:len(full) - len(raw)]
+    before = count_history(_uncovered(full, state), state.summary)
+    retained = [item.id for item in raw]
+    metrics = {}
+    if triggered and older:
+        from app.ai.memory.long_term.llmlingua_adapter import compress_history
+
+        budget = max(0, params.target_tokens - count_history(raw, ""))
+        extracted = await compress_history(older, budget)
+        if count_history(raw, extracted.text) > params.target_tokens:
+            raise ValueError("LLMLingua-2 输出超过共享历史预算")
+        state = replace(state, summary=extracted.text, summary_items=extracted.items,
+                        covered_message_id=older[-1].id, compressions=state.compressions + 1)
+        metrics = {**extracted.metrics, "model": extracted.model, "revision": extracted.revision}
+    after = count_history(raw, state.summary)
+    return PreparedHistory(
+        model_messages(raw, state.summary), replace(state, history_tokens=after),
+        {"status": "compressed" if metrics else "unchanged", "before_tokens": before, "after_tokens": after,
+         "retained_message_ids": retained, "retained_turns": len(raw) // 2,
+         "compressions": state.compressions, "covered_message_id": state.covered_message_id,
+         "llmlingua": metrics},
+        dict(skip_usage),
+    )
 
 
 def _chunks(golden: Golden, active: list[str]) -> list[dict]:
@@ -126,10 +164,10 @@ async def _conversation(
 ) -> None:
     params = AskParams()
     full: tuple[HistoryMessage, ...] = ()
-    states = {name: MemoryState() for name in ("rolling", "mem0")}
+    states = {name: MemoryState() for name in ("rolling", "mem0", "llmlingua")}
     active = list(case.documents)
     chunks = _chunks(golden, active)
-    needs_rolling = bool({"rolling", "recent", "mem0"}.intersection(strategies))
+    needs_rolling = bool({"rolling", "recent", "mem0", "llmlingua"}.intersection(strategies))
     for index, turn in enumerate(turns, 1):
         if swap := turn.replace_before:
             active[active.index(swap.previous)] = swap.current
@@ -137,6 +175,7 @@ async def _conversation(
 
         prepared = {}
         contexts = {}
+        extractive_error = None
         if needs_rolling:
             rolling_input = _uncovered(full, states["rolling"])
             started = perf_counter()
@@ -156,13 +195,23 @@ async def _conversation(
                 allow_compression=False,
             )
             contexts["mem0"] = ms(started)
+        if "llmlingua" in strategies:
+            started = perf_counter()
+            try:
+                prepared["llmlingua"] = await _extractive_history(full, states["llmlingua"], rolling, recent, params)
+            except (BusinessError, ValueError) as exc:
+                extractive_error = exc.detail if isinstance(exc, BusinessError) else str(exc)
+            contexts["llmlingua"] = ms(started)
 
         output = {}
         for name in strategies:
             item = prepared.get(name)
+            if name == "llmlingua" and extractive_error is not None:
+                output[name] = ([], None, None)
+                continue
             if item:
                 history = item.messages
-                if rolling.memory.compressions or rolling.trace["status"] == "fallback":
+                if name != "llmlingua" and (rolling.memory.compressions or rolling.trace["status"] == "fallback"):
                     history = _with_recent(item, recent)
             elif name == "recent":
                 history = recent
@@ -172,7 +221,10 @@ async def _conversation(
                 golden, turn, chunks, history, contexts.get(name, 0.0),
             )))
         for name, (history, item, task) in output.items():
-            result = await task
+            result = await task if task is not None else {
+                "status": "error", "error": extractive_error, "answer_usage": dict(unknown_usage),
+                "ttft_ms": None, "elapsed_ms": contexts[name],
+            }
             if item and result["status"] != "error":
                 states[name] = item.memory
             emit({
@@ -180,7 +232,7 @@ async def _conversation(
                 "check": turn.check.id if turn.check else None, "expected_route": turn.check.route if turn.check else None,
                 "critical": bool(turn.check and turn.check.critical),
                 "early": bool(turn.check and turn.check.early), "control": control,
-                "context_status": item.trace["status"] if item else "baseline",
+                "context_status": item.trace["status"] if item else ("error" if task is None else "baseline"),
                 "context_ms": contexts.get(name, 0.0),
                 "context_trace": item.trace if item else {},
                 "history_tokens_estimate": sum(model.token_count(message["content"]) for message in history),

@@ -1,8 +1,11 @@
 """核对固定回放采用的近期原文窗口。"""
 
-from app.ai.memory.short_term.history import HistoryMessage, MemoryState, PreparedHistory
+import asyncio
+from types import SimpleNamespace
+
+from app.ai.memory.short_term.history import HistoryMessage, MemoryState, PreparedHistory, count_history
 from app.modules.conversation.schemas import AskParams
-from scripts.evals.replay import _comparison_window, _with_recent
+from scripts.evals.replay import _comparison_window, _extractive_history, _with_recent
 
 
 def test_recent_baseline_never_inherits_uncompressed_full_window():
@@ -24,3 +27,39 @@ def test_compared_methods_receive_identical_raw_window_with_own_summary():
     window = _comparison_window(prepared, messages, AskParams())
     assert window == rows
     assert _with_recent(prepared, window) == [summary, *rows]
+
+
+def test_extractive_replay_uses_shared_original_window_and_remaining_budget(monkeypatch):
+    from app.ai.memory.long_term import llmlingua_adapter
+
+    messages = (
+        HistoryMessage(1, "user", "代号是蓝杉。"),
+        HistoryMessage(2, "assistant", "已确认。"),
+        HistoryMessage(3, "user", "最新预算为 180 元。"),
+        HistoryMessage(4, "assistant", "收到。"),
+    )
+    params = AskParams(trigger_tokens=200, target_tokens=100, keep_turns=1)
+    recent = [{"role": message.role, "content": message.content} for message in messages[2:]]
+    calls = []
+
+    async def extract(older, budget):
+        calls.append((older, budget))
+        return SimpleNamespace(
+            text="蓝杉", items=[{"text": "蓝杉", "source_message_ids": [1]}],
+            metrics={"classifier_windows": 1}, model="encoder", revision="snapshot",
+        )
+
+    monkeypatch.setattr(llmlingua_adapter, "compress_history", extract)
+    reference = PreparedHistory(recent, MemoryState(), {"status": "compressed"}, {})
+    result = asyncio.run(_extractive_history(messages, MemoryState(), reference, recent, params))
+    assert calls == [(messages[:2], params.target_tokens - count_history(messages[2:], ""))]
+    assert result.trace["status"] == "compressed"
+    assert result.trace["retained_message_ids"] == [3, 4]
+    assert result.trace["llmlingua"]["revision"] == "snapshot"
+    assert result.memory.summary_items[0]["source_message_ids"] == [1]
+    assert result.messages[-2:] == recent
+    unchanged = PreparedHistory(recent, MemoryState(), {"status": "unchanged"}, {})
+    following = asyncio.run(_extractive_history(messages, result.memory, unchanged, recent, params))
+    assert following.messages == result.messages
+    assert following.trace["status"] == "unchanged"
+    assert len(calls) == 1

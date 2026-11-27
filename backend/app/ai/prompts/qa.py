@@ -1,5 +1,10 @@
 """问答分流、日常对话和资料回答使用的系统提示。"""
 
+
+def compose_messages(prompt: str, history: list[dict[str, str]], current: str) -> list[dict[str, str]]:
+    return [{"role": "system", "content": prompt}, *history, {"role": "user", "content": current}]
+
+
 route_prompt = (
     "为用户最后一条消息选择回答方式。寒暄、闲聊、通用问题、写作和只讨论聊天中给出的信息用 chat。"
     "用户明确要求依据知识库或上传资料、询问当前资料中的事实、或继续追问刚才依据资料回答的内容时，用 knowledge。"

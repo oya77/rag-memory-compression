@@ -96,6 +96,17 @@ def _memory_activity(records: list[dict], strategy: str) -> dict | None:
     return result
 
 
+def _local_compression(records: list[dict]) -> dict:
+    active = [row for row in records if (row.get("context_trace") or {}).get("llmlingua")]
+    milliseconds = [row["context_ms"] for row in active if row.get("context_ms") is not None]
+    models = [row["context_trace"]["llmlingua"] for row in active if row["context_trace"]["llmlingua"].get("called_model")]
+    inference = [item["inference_ms"] for item in models if item.get("inference_ms") is not None]
+    return {"attempts": len(active), "prepare_ms_p50": _percentile(milliseconds, 0.5),
+            "prepare_ms_p95": _percentile(milliseconds, 0.95), "classifier_calls": len(models),
+            "classifier_input_tokens": sum(item["classifier_input_tokens"] for item in models),
+            "inference_ms_p50": _percentile(inference, 0.5)}
+
+
 def _input_saving(paired: dict, eligible: set[tuple], name: str, cases: dict[str, int]) -> dict:
     comparison = []
     for case, trial in eligible:
@@ -183,6 +194,8 @@ def aggregate(
         }
         if mode == "e2e" and "budget_changes" in cases and name in ("rolling", "mem0"):
             stats[name]["provenance"] = _provenance(rows, repeats or 0)
+        if name == "llmlingua":
+            stats[name]["local_compression"] = _local_compression(rows)
         sessions = defaultdict(list)
         for row in rows:
             if cases.get(row["case"], 0):
@@ -221,7 +234,7 @@ def aggregate(
         acceptance["full_quality"] = full >= 0.90 if ready("full") and full is not None else None
         acceptance["full_critical"] = not (stats["full"]["critical_failures"] or stats["full"]["control_failures"]) if ready("full") else None
     savings = {}
-    for name in ("rolling", "mem0"):
+    for name in ("rolling", "mem0", "llmlingua"):
         if name in stats:
             actual = stats[name]["quality"]["rate"]
             early = stats[name]["early_quality"]["rate"]
@@ -243,7 +256,7 @@ def aggregate(
                 paired.get(key, {}).get(name, {}).get("compressions", 0) >= cases[key[0]]
                 for key in compression_sessions
             ) if ready(name) and compression_sessions else None
-            if mode == "e2e":
+            if mode == "e2e" and name != "llmlingua":
                 saving = _input_saving(paired, long_sessions, name, cases)
                 savings[name] = saving
                 gate = "long_input_saving" if name == "rolling" else "mem0_long_input_saving"
@@ -294,6 +307,14 @@ def markdown(summary: dict) -> str:
         )
     if summary["mode"] == "replay":
         lines.extend(("", "固定回放仅检查点调用回答模型。其余轮次使用标准文本推进会话，压缩调用计入用量。"))
+    if activity := summary["strategies"].get("llmlingua", {}).get("local_compression"):
+        p50 = activity["prepare_ms_p50"]
+        time = f"{p50:g} ms" if p50 is not None else "未知"
+        inference = activity["inference_ms_p50"]
+        elapsed = f"{inference:g} ms" if inference is not None else "未知"
+        lines.extend(("", f"LLMLingua-2 本地压缩 {activity['attempts']} 次，准备上下文耗时中位数 {time}。"
+                      f"分类器推理 {activity['classifier_calls']} 次，输入 {activity['classifier_input_tokens']} token，"
+                      f"推理耗时中位数 {elapsed}。表中的 LLM 用量统计生成模型的实际调用。"))
     if summary["long_dialogues"]["by_strategy"]:
         lines.extend(("", "## 配对长会话输入节省比例", ""))
         for name, saving in summary["long_dialogues"]["by_strategy"].items():

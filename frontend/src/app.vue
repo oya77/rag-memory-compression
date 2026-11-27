@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from './api.js'
 import chat from './chat.vue'
 import documents from './documents.vue'
+import experiment from './experiment.vue'
 import inspector from './inspector.vue'
 import { documentName, documentState, method_name } from './formats.js'
 import { useWorkbench } from './use-workbench.js'
@@ -302,6 +303,7 @@ async function retry(id) {
 
     <nav class="toolbar" aria-label="工作台" :class="{ 'chat-toolbar': view === 'chat' }">
       <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">会话</button>
+      <button type="button" :aria-pressed="view === 'experiment'" @click="showView('experiment')">压缩实验</button>
       <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">资料</button>
     </nav>
 
@@ -333,7 +335,7 @@ async function retry(id) {
         @refresh="refreshChat"
       />
       <documents
-        v-else
+        v-else-if="view === 'documents'"
         :key="libraryId"
         :knowledge-base="library"
         :documents="files"
@@ -350,6 +352,7 @@ async function retry(id) {
         @retry="retry"
         @refresh="documentFeedback = ''; library ? loadDocuments() : loadLibraries()"
       />
+      <experiment v-show="view === 'experiment'" :conversation="conversation" />
     </main>
 
     <inspector

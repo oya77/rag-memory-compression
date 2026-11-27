@@ -1,0 +1,5 @@
+# 可选的本地 CPU 实验依赖。
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
+transformers==4.57.6
+tokenizers==0.22.2

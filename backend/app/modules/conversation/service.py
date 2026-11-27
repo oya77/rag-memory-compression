@@ -166,6 +166,23 @@ async def update_conversation(db: AsyncSession, conversation_id: int, payload: C
     return await get_conversation(db, conversation_id)
 
 
+async def _read_history(db: AsyncSession, conversation_id: int, covered_id: int | None = None) -> tuple[HistoryMessage, ...]:
+    query = select(Message.id, Message.role, Message.content).where(
+        Message.conversation_id == conversation_id, Message.is_deleted.is_(False),
+    )
+    if covered_id is not None:
+        query = query.where(Message.id > covered_id)
+    rows = await db.execute(query.order_by(Message.id))
+    return tuple(HistoryMessage(*message) for message in rows)
+
+
+async def get_history_snapshot(db: AsyncSession, conversation_id: int) -> tuple[HistoryMessage, ...]:
+    """复制已提交的完整原话，关闭事务后再执行独立实验。"""
+    async with db.begin():
+        row = await _get_conversation(db, conversation_id)
+        return await _read_history(db, row.id)
+
+
 async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mode: str | None = None) -> AskContext:
     # 只在读取时持有连接，模型调用期间不占用数据库事务。
     async with db.begin():
@@ -177,18 +194,8 @@ async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mod
         method = history_mode or row.compression_method
         if method in {"full", "recent"}:
             state = MemoryState()
-        messages = await db.execute(
-            select(Message.id, Message.role, Message.content)
-            .where(
-                Message.conversation_id == row.id,
-                Message.id > (state.covered_message_id or 0),
-                Message.is_deleted.is_(False),
-            )
-            .order_by(Message.id)
-        )
-        return AskContext(row.id, row.knowledge_base_id, row.revision, tuple(
-            HistoryMessage(*message) for message in messages
-        ), state, method)
+        messages = await _read_history(db, row.id, state.covered_message_id)
+        return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method)
 
 
 async def _validate_sources(db: AsyncSession, context: AskContext, memory: MemoryState) -> None:

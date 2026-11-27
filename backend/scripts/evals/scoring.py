@@ -1,13 +1,13 @@
 """为固定用例核对答案字段、分流和逐项引用。"""
 
 import re
-import unicodedata
+
+from app.ai.memory.experiments.scoring import (
+    aliases, answer_fields, citation_mark as _cite, normalize, value_text, values_for_field,
+)
 
 from .dataset import Check, Document, Source
 
-_cite = re.compile(r"\[([1-9][0-9]?)\]")
-_field = re.compile(r"^[\s*>#·\-•|]*(?:\d+[.)、]\s*)?([^:：\n]{1,30})[:：]\s*(.+)$")
-_unit_value = re.compile(r"(\d+(?:\.\d+)?|[零〇一二三四五六七八九十百千万两]+)(?:元|人|册|天|分钟|小时)")
 _unset = {"未设置", "没有设置", "尚未设置", "未设"}
 _missing = re.compile(
     r"缺少(?:相关|可用|足够|资料|信息|依据|证据)|(?:无法|不能|难以|未能)(?:据此|从中)?(?:确认|确定|核实|判断)"
@@ -28,22 +28,6 @@ _invented = {
 }
 
 
-def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text).casefold()
-    return re.sub(r"[\s*_`'\"“”「」『』。！!，,；;|]+", "", text)
-
-
-def _value(text: str) -> str:
-    body = _cite.sub("", text).strip()
-    return normalize(re.split(r"[（(]", body, maxsplit=1)[0]).rstrip(".")
-
-
-def _aliases(values: list[str]) -> set[str]:
-    normalized = {_value(value) for value in values}
-    # 检查点已在字段和问题中限定单位，允许答案只写数值。
-    return normalized | {match[1] for value in normalized if (match := _unit_value.fullmatch(value))}
-
-
 def _matches_source(citation: dict, source: Source, docs: dict[str, Document]) -> bool:
     doc = docs[source.document]
     if citation.get("file_name") != doc.file or normalize(source.text) not in normalize(citation.get("text", "")):
@@ -56,24 +40,18 @@ def _matches_source(citation: dict, source: Source, docs: dict[str, Document]) -
 
 
 def score(check: Check, answer: str, route: str, citations: list[dict], docs: dict[str, Document]) -> dict:
-    labels: dict[str, list[str]] = {}
-    for line in re.split(r"[\n；;]", answer):
-        if match := _field.match(line.strip()):
-            key, value = match.groups()
-            labels.setdefault(normalize(key), []).append(value)
+    labels = answer_fields(answer, (item.key for item in check.values))
     citation_map = {str(citation.get("number")): citation for citation in citations}
     expected_by_key = []
     answer_ok = True
     evidence_ok = all(number in citation_map for number in _cite.findall(answer))
     for expected in check.values:
-        key = normalize(expected.key)
-        current_labels = (key, f"当前{key}", f"最新{key}", f"最终{key}", f"实际{key}")
-        values = [value for label in current_labels for value in labels.get(label, [])]
-        accepted, rejected = _aliases(expected.accept), _aliases(expected.reject)
+        values = values_for_field(labels, expected.key)
+        accepted, rejected = aliases(expected.accept), aliases(expected.reject)
         if (check.route == "chat" and not expected.sources
                 and accepted & _unset and accepted <= _unset | {"未提供"}):
             accepted.add("无")
-        given = [_value(value) for value in values]
+        given = [value_text(value) for value in values]
         matched = bool(given) and all(value in accepted for value in given)
         stale = any(value in rejected for value in given)
         answer_ok &= matched and not stale

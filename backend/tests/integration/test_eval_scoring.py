@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.ai.memory.experiments.scoring import score_demo
 from scripts.evals.dataset import Turn, load_golden
 from scripts.evals.scoring import score
 
@@ -35,12 +36,19 @@ def test_numeric_value_may_omit_implicit_unit(golden, answer, passed):
 @pytest.mark.parametrize(("answer", "passed"), [
     ("代号：蓝杉\n旧预算：300 元\n当前预算：180", True),
     ("代号：蓝杉\n预算：180 元（原为 300 元）", True),
+    ("代号：蓝杉\n预算：以前是 300 元，现在是 180 元", True),
+    ("代号\n蓝杉\n预算\n180 元", True),
+    ("代号\n预算", False),
+    ("代号\n蓝杉\n预算\n300 元", False),
     ("代号：蓝杉\n旧预算：180", False),
     ("代号：蓝杉\n预算：300\n当前预算：180", False),
 ])
 def test_current_value_ignores_history_and_detects_conflicting_current_values(golden, answer, passed):
     check = _check(golden, "budget_changes", "corrected")
     assert score(check, answer, "chat", [], golden.documents)["ok"] == passed
+    experiment = score_demo(answer, [item.model_dump() for item in check.values])
+    assert (experiment["status"] == "pass") == passed
+    assert [item["field"] for item in experiment["items"]] == ["代号", "预算"]
 
 
 @pytest.mark.parametrize(("answer", "passed"), [

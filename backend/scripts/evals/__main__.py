@@ -12,7 +12,8 @@ from uuid import uuid4
 from .dataset import expand, load_golden
 from .report import aggregate, markdown
 
-strategies = ("full", "recent", "rolling", "mem0")
+conversation_strategies = ("full", "recent", "rolling", "mem0")
+strategies = (*conversation_strategies, "llmlingua")
 
 
 def _dump(path: Path, data) -> None:
@@ -25,7 +26,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("validate", help="离线校验固定金标")
     run = commands.add_parser("run", help="运行真实模型评测")
     run.add_argument("--mode", choices=("replay", "e2e"), required=True)
-    run.add_argument("--strategy", choices=strategies, nargs="+", default=list(strategies))
+    run.add_argument("--strategy", choices=strategies, nargs="+", default=list(conversation_strategies))
     run.add_argument("--case", nargs="+", help="限制会话用例 ID")
     run.add_argument("--repeats", type=int, default=3)
     run.add_argument("--jobs", type=int, default=4)
@@ -43,6 +44,8 @@ def main() -> int:
 
     if args.repeats < 1 or args.jobs < 1:
         parser.error("--repeats 和 --jobs 必须为正整数")
+    if "llmlingua" in args.strategy and args.mode != "replay":
+        parser.error("LLMLingua-2 在压缩实验和固定回放中运行，请使用 --mode replay")
     from app.core import config
     from app.modules.conversation.schemas import AskParams
 
@@ -56,6 +59,11 @@ def main() -> int:
     if args.case and set(args.case) != {case.id for case in cases}:
         parser.error("存在无法识别的用例 ID")
     names = list(dict.fromkeys(args.strategy))
+    extractor = {}
+    if "llmlingua" in names:
+        from app.ai.memory.long_term.llmlingua_adapter import model_id, revision
+
+        extractor = {"llmlingua": {"model": model_id, "revision": revision}}
     try:
         output.mkdir(parents=True, exist_ok=False)
     except FileExistsError:
@@ -66,6 +74,8 @@ def main() -> int:
         "cases": [case.id for case in cases], "chat_model": config.chat_model(), "auxiliary_model": config.auxiliary_model(),
         "embedding_model": config.embedding_model(), "tokenizer": config.tokenizer_name(),
         "ask_params": AskParams().model_dump(),
+        "document_versions": {key: {"file": doc.file, "version": doc.version} for key, doc in golden.documents.items()},
+        **extractor,
     })
     records = []
     expected_turns = {

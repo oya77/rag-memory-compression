@@ -122,5 +122,6 @@ export const api = {
   createConversation: (kb, payload = {}) => request(`/knowledge-bases/${kb}/conversations`, json('POST', payload)),
   getConversation: (id) => request(`/conversations/${id}`),
   updateConversation: (id, payload) => request(`/conversations/${id}`, json('PATCH', payload)),
+  runExperiment: (payload, signal) => request('/memory-experiments/run', { ...json('POST', payload), signal }),
   ask,
 }

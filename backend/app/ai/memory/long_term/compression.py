@@ -29,13 +29,13 @@ def _item(record: dict) -> dict:
     return {"text": record["text"], "source_message_ids": record["source_message_ids"]}
 
 
-async def _recall(scope: str, records: dict, question: str, metrics: dict) -> list[dict]:
+async def _recall(scope: str, records: dict, question: str, metrics: dict, store: mem0_store.MemoryStore) -> list[dict]:
     if not records:
         return []
     started = perf_counter()
     metrics["embedding_tokens_estimate"] += model.token_count(question)
     try:
-        keys = await mem0_store.recall(scope, list(records), question)
+        keys = await store.recall(scope, list(records), question)
         return [records[key] for key in dict.fromkeys(keys) if key in records]
     finally:
         metrics["search_ms"] += round((perf_counter() - started) * 1000, 2)
@@ -44,12 +44,12 @@ async def _recall(scope: str, records: dict, question: str, metrics: dict) -> li
 async def _compress(
     scope: str, records: dict, evicted: tuple[memory.HistoryMessage, ...],
     recent: tuple[memory.HistoryMessage, ...], question: str, budget: int,
-    usage: dict, metrics: dict,
+    usage: dict, metrics: dict, store: mem0_store.MemoryStore,
 ) -> tuple[dict, bool]:
     prior = list(records.values())
     if len(prior) > 20:
         changes = "\n".join(item.content for item in evicted if item.role == "user")
-        prior = await _recall(scope, records, model.token_tail(changes, 1700) or question, metrics)
+        prior = await _recall(scope, records, model.token_tail(changes, 1700) or question, metrics, store)
     prior = memory.fit_summary_items(prior, budget)
     proposed, clipped = await memory.summarize_history(
         evicted, recent, [_item(record) for record in prior], budget, usage, current_question=question,
@@ -61,7 +61,7 @@ async def _compress(
         for item in proposed:
             record = _record(item)
             key = record["key"]
-            if key not in records and await mem0_store.put(scope, key, item["text"]):
+            if key not in records and await store.put(scope, key, item["text"]):
                 metrics["written"] += 1
                 metrics["embedding_tokens_estimate"] += model.token_count(item["text"])
             active[key] = record
@@ -74,6 +74,7 @@ async def prepare_mem0(
     messages: tuple[memory.HistoryMessage, ...], state: memory.MemoryState, params: AskParams,
     *, current_question: str, scope: str, matched_window: tuple[int, ...] | None = None,
     allow_compression: bool = True, progress: Progress | None = None,
+    store: mem0_store.MemoryStore = mem0_store,
 ) -> memory.PreparedHistory:
     """评测可匹配滚动摘要的近期窗口，常规问答按当前会话预算选择。"""
     started = begin(progress, "history_check")
@@ -113,10 +114,10 @@ async def prepare_mem0(
             raise ValueError("近期原文已超过历史预算")
         clipped = False
         if evicted and compress:
-            records, clipped = await _compress(scope, records, evicted, recent, current_question, budget, usage, metrics)
+            records, clipped = await _compress(scope, records, evicted, recent, current_question, budget, usage, metrics, store)
 
         query = model.token_tail(current_question, 1500)
-        ranked = await _recall(scope, records, query, metrics) if query and budget else []
+        ranked = await _recall(scope, records, query, metrics, store) if query and budget else []
         selected = [item for item in (_item(record) for record in ranked) if memory.fit_summary_items([item], budget)]
         selected = memory.fit_summary_items(selected, budget)
         metrics["recalled"] = len(selected)

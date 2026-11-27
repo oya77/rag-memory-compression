@@ -70,6 +70,25 @@ npm run dev -- --host 127.0.0.1
 
 压缩前后对比按**触发当轮的会话历史**统计。压缩前可查看已有摘要和未覆盖的原话，压缩后可查看当轮带入的新摘要或 Mem0 要点及保留的原话。这里的 token 是历史上下文估算，评测另行统计整个会话的模型调用用量。
 
+## 压缩实验
+
+打开工作台的「压缩实验」，选择黄金集 v1 的蓝杉预算更正样例，或复制当前会话已保存的完整原话。用同一个问题、阈值、目标和近期窗口，对照**完整历史、仅近期原文、滚动摘要、Mem0 和 LLMLingua-2**。完整历史显示将原话全部带入的基线。压缩触发后，其余方法共用相同的近期原话边界。
+
+结果显示真实回答、历史上下文 token、模型调用用量和各方法耗时。点开单组结果可以核对完整回答输入、压缩要点和来源消息。使用冻结样例的原问题时，还能看见代号和现行预算的逐字段评分。实验直接使用共同会话上下文，Mem0 对照使用独立的临时 Qdrant 集合。
+
+### 安装 LLMLingua-2 实验依赖
+
+LLMLingua-2 使用微软发布的多语 BERT 分类器，在本机选择应保留的原文字片段。以下命令在 `backend` 执行，首次下载模型权重约 709 MB。启动服务时使用同一个虚拟环境。 [官方模型和固定版本](https://huggingface.co/microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank/tree/5f0c82792b7ea14c6484e015b6a072009496b7f2)
+
+```powershell
+.\.venv\scripts\python.exe -m pip install -r requirements-llmlingua.txt
+.\.venv\scripts\hf.exe download microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank config.json tokenizer.json tokenizer_config.json special_tokens_map.json vocab.txt model.safetensors --revision 5f0c82792b7ea14c6484e015b6a072009496b7f2
+```
+
+模型权重下载后从本地缓存加载。依赖或权重缺失时，该组结果会说明加载条件，其余组继续运行。
+
+使用 `uv` 创建的虚拟环境也可以运行 `uv pip install --python .\.venv\scripts\python.exe -r requirements-llmlingua.txt` 安装可选依赖。
+
 ## 架构与配置
 
 Vue 工作台通过 FastAPI 管理知识库、文档及会话，并接收 SSE 问答事件。后端先准备会话上下文，再判断是否需要查资料。资料问答按需改写追问，从当前知识库的有效文档版本检索，并以可引用的证据生成回答。
@@ -87,6 +106,10 @@ flowchart TD
     api --> history["会话历史压缩<br/>滚动摘要与 Mem0"]
     history --> provider
     history -->|Mem0| memories[("记忆 Qdrant<br/>要点写入与召回")]
+    api --> lab["压缩实验<br/>冻结样例或只读会话快照"]
+    lab --> provider
+    lab --> classifier["本地 LLMLingua-2"]
+    lab --> vectors[("实验内存 Qdrant")]
 ```
 
 [后端路由](./backend/app/router_registry.py) · [文档入库与检索](./backend/app/modules/knowledge/service.py) · [会话持久化](./backend/app/modules/conversation/service.py) · [Mem0 向量存储](./backend/app/ai/memory/long_term/mem0_store.py)
@@ -135,6 +158,7 @@ flowchart TD
 
 ```powershell
 .\.venv\scripts\python.exe -B -m scripts.evals run --mode replay --case budget_changes --repeats 1
+.\.venv\scripts\python.exe -B -m scripts.evals run --mode replay --strategy full recent rolling mem0 llmlingua --repeats 3
 .\.venv\scripts\python.exe -B -m scripts.evals run --mode e2e --strategy full recent rolling mem0 --repeats 3
 ```
 
@@ -149,8 +173,12 @@ flowchart TD
 | 完整历史 | 90/90 | 90/90 | 36/36 |
 | 仅近期原文 | 66/90 | 60/90 | 6/36 |
 | 滚动摘要 | 90/90 | 90/90 | 36/36 |
+| Mem0 | 90/90 | 90/90 | 36/36 |
+| LLMLingua-2 | 90/90 | — | — |
 
-蓝杉会话每遍触发 7 次滚动压缩，原话审计通过 12/12。3 个配对长会话中，滚动摘要的整段 LLM 输入减少 **67.1%**，计入摘要、分流、改写和回答。真实端到端滚动摘要组首段正文耗时中位数为普通轮 **0.84 秒**、压缩轮 **2.62 秒**。
+蓝杉会话每遍触发 7 次压缩，滚动摘要和 Mem0 的原话审计各通过 12/12。3 个配对长会话中，两种方式的整段 LLM 输入都减少 **67.1%**，计入摘要、分流、改写和回答。真实端到端首段正文耗时中位数分别为滚动摘要普通轮 **0.89 秒**、压缩轮 **2.64 秒**，Mem0 普通轮 **1.35 秒**、压缩轮 **3.77 秒**。
+
+LLMLingua-2 在固定输入回放中通过 90/90，早期信息 36/36。该组生成模型输入为 **70,560 token**，完整历史组为 **303,798 token**。固定回放仅在检查点调用回答模型。该次并发测试包含 39 次本地分类器推理，CPU 推理耗时中位数 **12.91 秒**。
 
 ### 6,000／3,000 token 早期对照
 
