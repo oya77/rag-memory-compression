@@ -1,5 +1,6 @@
 """组织会话历史、对话分流、证据回答和 SSE 事件。"""
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -10,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.llm.providers import dashscope as model
+from app.ai.memory.progress import Progress, begin, report
 from app.ai.memory.short_term import history as memory
 from app.ai.prompts.qa import answer_prompt, chat_prompt, route_prompt
 from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
@@ -138,37 +140,52 @@ async def _retrieve(kb_id: int, version_ids: list[int], query: str, top_k: int) 
 
 def baseline_history(
     messages: tuple[memory.HistoryMessage, ...], params: AskParams, method: str,
-    *, matched_ids: list[int] | None = None,
+    *, matched_ids: list[int] | None = None, progress: Progress | None = None,
 ) -> memory.PreparedHistory:
+    started = begin(progress, "history_check")
     before = memory.count_history(messages, "")
+    report(progress, "history_check", "done", started=started, history_tokens=before,
+           trigger_tokens=params.trigger_tokens, target_tokens=params.target_tokens, should_compress=False)
     recent = messages
     if method == "recent":
+        started = begin(progress, "history_split")
         if matched_ids is None:
             start, _ = memory.recent_window(messages, params.keep_turns, params.target_tokens)
             recent = messages[start:]
         else:
             chosen = set(matched_ids)
             recent = tuple(item for item in messages if item.id in chosen)
+        retained = {item.id for item in recent}
+        report(progress, "history_split", "done", started=started, retained_turns=len(recent) // 2,
+               retained_message_ids=[item.id for item in recent],
+               evicted_message_ids=[item.id for item in messages if item.id not in retained])
+    else:
+        report(progress, "history_split", "skipped")
+    report(progress, "history_compress", "skipped", compression_method=method)
+    started = begin(progress, "history_assemble")
     after = memory.count_history(recent, "")
-    return memory.PreparedHistory(
-        [{"role": item.role, "content": item.content} for item in recent],
-        memory.MemoryState(history_tokens=after),
+    return memory.assemble_history(
+        recent, "", memory.MemoryState(history_tokens=after),
         {"status": "unchanged", "before_tokens": before, "after_tokens": after,
          "retained_turns": len(recent) // 2, "retained_message_ids": [item.id for item in recent]},
-        {"input_tokens": 0, "output_tokens": 0},
+        {"input_tokens": 0, "output_tokens": 0}, progress, started=started,
     )
 
 
-async def _prepare_history(context: conversation.AskContext, params: AskParams, question: str) -> memory.PreparedHistory:
+async def _prepare_history(
+    context: conversation.AskContext, params: AskParams, question: str, progress: Progress,
+) -> memory.PreparedHistory:
     method = context.compression_method
     if method in {"full", "recent"}:
-        return baseline_history(context.messages, params, method)
+        return baseline_history(context.messages, params, method, progress=progress)
     if method == "mem0":
         from app.ai.memory.long_term.compression import prepare_mem0
 
         scope = f"kb-{context.knowledge_base_id}-session-{context.conversation_id}"
-        return await prepare_mem0(context.messages, context.memory, params, current_question=question, scope=scope)
-    return await memory.prepare_history(context.messages, context.memory, params, current_question=question)
+        return await prepare_mem0(context.messages, context.memory, params, current_question=question, scope=scope,
+                                  progress=progress)
+    return await memory.prepare_history(context.messages, context.memory, params, current_question=question,
+                                        progress=progress)
 
 
 async def ask_events(db: AsyncSession, context: conversation.AskContext, payload: AskRequest) -> AsyncIterator[str]:
@@ -183,9 +200,32 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
 
         yield _step("context", "running")
         step_started = perf_counter()
-        prepared = await _prepare_history(context, params, question)
+        pipeline = {}
+        events: asyncio.Queue[tuple[str, str, dict] | None] = asyncio.Queue(maxsize=12)
+
+        def publish(name: str, status: str, details: dict) -> None:
+            events.put_nowait((name, status, details))
+
+        async def prepare() -> memory.PreparedHistory:
+            try:
+                return await _prepare_history(context, params, question, publish)
+            finally:
+                events.put_nowait(None)
+
+        pending = asyncio.create_task(prepare())
+        try:
+            while (update := await events.get()) is not None:
+                step, status, details = update
+                pipeline[step] = {**details, "status": status}
+                yield _step(step, status, details)
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+        prepared = await pending
         trace["context"] = {
             **prepared.trace,
+            "pipeline": pipeline,
             "compression_method": context.compression_method,
             "elapsed_ms": _elapsed(step_started),
             "model": config.auxiliary_model() if prepared.trace["status"] != "unchanged" else None,
@@ -196,11 +236,13 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
                     "tokens": prepared.trace["before_tokens"],
                     "summary": context.memory.summary,
                     "message_ids": [message.id for message in context.messages],
+                    "summary_items": context.memory.summary_items,
                 },
                 "after": {
                     "tokens": prepared.trace["after_tokens"],
                     "summary": prepared.memory.summary,
                     "message_ids": prepared.trace["retained_message_ids"],
+                    "summary_items": prepared.memory.summary_items,
                 },
             }
         context_status = "fallback" if prepared.trace["status"] == "fallback" else "done"
@@ -297,11 +339,19 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             _sum_usage([usage["output_tokens"] for usage in usage_parts]),
         )
         tokens.update(summary=summary_tokens, route=route_tokens, answer=answer_tokens)
-        done = await conversation.save_answer(
-            db, context, question=question, answer=answer, citations=citations, params=effective,
-            rewritten_question=query, trace=trace, tokens=tokens, memory=prepared.memory,
-        )
-        yield _event("done", {**done, "complete_ms": _elapsed(started)})
+        save_started = perf_counter()
+        yield _step("history_save", "running")
+        try:
+            done = await conversation.save_answer(
+                db, context, question=question, answer=answer, citations=citations, params=effective,
+                rewritten_question=query, trace=trace, tokens=tokens, memory=prepared.memory,
+            )
+        except Exception:
+            yield _step("history_save", "error", {"elapsed_ms": _elapsed(save_started)})
+            raise
+        complete_ms = _elapsed(started)
+        yield _step("history_save", "done", {**pipeline["history_save"], "elapsed_ms": _elapsed(save_started)})
+        yield _event("done", {**done, "complete_ms": complete_ms})
     except BusinessError as exc:
         yield _event("error", {"message": exc.detail, "code": exc.status_code})
     except Exception:

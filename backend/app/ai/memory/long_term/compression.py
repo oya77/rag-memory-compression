@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from app.ai.llm.providers import dashscope as model
 from app.ai.memory.long_term import mem0_store
+from app.ai.memory.progress import Progress, begin, report
 from app.ai.memory.short_term import history as memory
 from app.core.logging import get_logger
 
@@ -72,15 +73,20 @@ async def _compress(
 async def prepare_mem0(
     messages: tuple[memory.HistoryMessage, ...], state: memory.MemoryState, params: AskParams,
     *, current_question: str, scope: str, matched_window: tuple[int, ...] | None = None,
-    allow_compression: bool = True,
+    allow_compression: bool = True, progress: Progress | None = None,
 ) -> memory.PreparedHistory:
     """评测可匹配滚动摘要的近期窗口，常规问答按当前会话预算选择。"""
+    started = begin(progress, "history_check")
     before = memory.count_history(messages, state.summary)
+    compress = matched_window is not None or (allow_compression and before > params.trigger_tokens)
+    report(progress, "history_check", "done", started=started, history_tokens=before,
+           trigger_tokens=params.trigger_tokens, target_tokens=params.target_tokens, should_compress=compress)
     usage: dict[str, int | None] = {"input_tokens": 0, "output_tokens": 0}
     metrics = {"written": 0, "recalled": 0, "write_ms": 0.0, "search_ms": 0.0, "embedding_tokens_estimate": 0}
     records = {record["key"]: record for record in state.mem0_records or []}
+    split_started = begin(progress, "history_split") if compress else None
+    compression_started = assembly_started = None
     try:
-        compress = matched_window is not None or (allow_compression and before > params.trigger_tokens)
         if matched_window is not None:
             start = len(messages) - len(matched_window)
             if start < 0 or tuple(item.id for item in messages[start:]) != tuple(matched_window):
@@ -92,6 +98,16 @@ async def prepare_mem0(
 
         recent, evicted = messages[start:], messages[:start]
         recent_tokens = memory.count_history(recent, "")
+        recent_ids = [message.id for message in recent]
+        if compress:
+            report(progress, "history_split", "done", started=split_started, retained_turns=len(recent) // 2,
+                   retained_message_ids=recent_ids, evicted_message_ids=[message.id for message in evicted])
+            split_started = None
+            compression_started = begin(progress, "history_compress", compression_method="mem0")
+        else:
+            report(progress, "history_split", "skipped")
+            report(progress, "history_compress", "skipped", compression_method="mem0")
+            assembly_started = begin(progress, "history_assemble")
         budget = (params.target_tokens if compress else params.trigger_tokens) - recent_tokens
         if budget < 0:
             raise ValueError("近期原文已超过历史预算")
@@ -104,28 +120,43 @@ async def prepare_mem0(
         selected = [item for item in (_item(record) for record in ranked) if memory.fit_summary_items([item], budget)]
         selected = memory.fit_summary_items(selected, budget)
         metrics["recalled"] = len(selected)
+        covered = evicted[-1].id if evicted else state.covered_message_id
+        if compress:
+            report(progress, "history_compress", "done", started=compression_started, compression_method="mem0",
+                   covered_message_id=covered, summary_items_count=len(selected), **usage)
+            compression_started = None
+            assembly_started = begin(progress, "history_assemble")
         summary = memory.summary_text(selected)
         after = memory.count_history(recent, summary)
         next_state = replace(state, summary=summary, summary_items=selected, history_tokens=after,
                              mem0_records=list(records.values()))
         if compress:
             next_state = replace(
-                next_state, covered_message_id=evicted[-1].id if evicted else state.covered_message_id,
+                next_state, covered_message_id=covered,
                 before_tokens=before, after_tokens=after, retained_turns=len(recent) // 2,
                 compressions=state.compressions + 1,
             )
-        return memory.PreparedHistory(memory.model_messages(recent, summary), next_state, {
+        return memory.assemble_history(recent, summary, next_state, {
             "status": "compressed" if compress else "unchanged", "before_tokens": before, "after_tokens": after,
-            "retained_turns": len(recent) // 2, "retained_message_ids": [message.id for message in recent],
+            "retained_turns": len(recent) // 2, "retained_message_ids": recent_ids,
             "covered_message_id": next_state.covered_message_id, "compressions": next_state.compressions,
             "summary_truncated": clipped, "mem0": metrics,
-        }, usage)
+        }, usage, progress, started=assembly_started)
     except Exception as exc:
         logger.warning("Mem0 历史压缩失败 {}", type(exc).__name__)
+        warning = "Mem0 暂不可用，本轮使用预算内的近期原文。下一轮可重试压缩。"
+        if split_started is not None:
+            report(progress, "history_split", "fallback", started=split_started, warning=warning)
+            report(progress, "history_compress", "skipped", compression_method="mem0")
+        if compression_started is not None:
+            report(progress, "history_compress", "fallback", started=compression_started, compression_method="mem0",
+                   covered_message_id=state.covered_message_id, warning=warning, **usage)
+        if assembly_started is None:
+            assembly_started = begin(progress, "history_assemble")
         raw, _, retained = memory.fallback_window(messages, replace(state, summary="", summary_items=[]), params)
-        return memory.PreparedHistory(memory.model_messages(raw, ""), state, {
+        return memory.assemble_history(raw, "", state, {
             "status": "fallback", "before_tokens": before, "after_tokens": memory.count_history(raw, ""),
             "retained_turns": retained, "retained_message_ids": [message.id for message in raw],
             "covered_message_id": state.covered_message_id, "compressions": state.compressions,
-            "warning": "Mem0 暂不可用，本轮使用预算内的近期原文。下一轮可重试压缩。", "mem0": metrics,
-        }, usage)
+            "warning": warning, "mem0": metrics,
+        }, usage, progress, started=assembly_started)

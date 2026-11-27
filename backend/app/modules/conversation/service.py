@@ -253,6 +253,12 @@ async def save_answer(
     message = Message(conversation_id=context.conversation_id, role="assistant", content=answer, citations=citations)
     db.add_all((user_message, message))
     await db.flush()
+    pipeline = trace.get("context", {}).get("pipeline")
+    if pipeline is not None:
+        pipeline["history_save"] = {
+            "status": "done", "covered_message_id": state["covered_message_id"],
+            "history_tokens": state["history_tokens"], "compressions": state["compressions"],
+        }
     run = QaRun(
         message_id=message.id, params=params, rewritten_question=rewritten_question,
         trace=trace, tokens=tokens,

@@ -341,7 +341,7 @@ function replaceFile(event) {
   font: 700 10px ui-monospace, monospace;
 }
 
-.file-type[data-type='PDF'] { color: #ffc4dc; }
+.file-type[data-type='PDF'] { color: #992f52; }
 .file-type[data-type='TXT'] { color: var(--good); }
 .file-label { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
 .file-meta, .document-date { color: var(--muted); white-space: nowrap; font-size: 11px; }

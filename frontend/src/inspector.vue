@@ -1,10 +1,11 @@
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { answerRoute, count, defaults, documentName, location, method_name, retrievedChunks, routeName, traceStep } from './formats.js'
 import comparison from './comparison.vue'
 
 const props = defineProps({
   panel: { type: String, required: true },
+  compareId: Number,
   conversation: Object,
   trace: Object,
   stream: Object,
@@ -15,16 +16,16 @@ const props = defineProps({
   documents: { type: Array, required: true },
   documentsLoaded: Boolean,
 })
-const emit = defineEmits(['close', 'panel', 'apply-params', 'citation', 'retry-preview', 'jump'])
+const emit = defineEmits(['close', 'panel', 'apply-params', 'citation', 'retry-preview', 'jump', 'compared'])
 
 const settings = reactive({ ...props.params })
 const settingsError = ref('')
 const settingsSaved = ref(false)
 
 const titles = {
-  memory: '记忆压缩',
-  trace: 'RAG 过程',
-  retrieval: '召回片段',
+  memory: '历史压缩',
+  trace: '本轮过程',
+  retrieval: '资料来源',
   settings: '会话参数',
   citation: '引用原文',
   document: '文档详情',
@@ -40,10 +41,15 @@ const stages = { queued: '等待处理', parsing: '解析与切片', embedding: 
 const method = computed(() => props.conversation?.compression_method ?? 'rolling')
 const memory = computed(() => props.conversation?.memory)
 const items = computed(() => memory.value?.summary_items)
-const sources = computed(() => new Map((props.conversation?.messages ?? []).map((message, index) => [message.id, {
-  ...message,
-  label: (message.role === 'user' ? '用户' : '助手') + ' · 第 ' + (index + 1) + ' 条消息',
-}])))
+const sources = computed(() => {
+  let round = 0
+  return new Map((props.conversation?.messages ?? []).map((message, index) => {
+    if (message.role === 'user') round++
+    const role = message.role === 'user' ? '用户' : '助手'
+    const label = [role, round && `第 ${round} 轮`, `第 ${index + 1} 条消息`].filter(Boolean).join(' · ')
+    return [message.id, { ...message, label }]
+  }))
+})
 
 const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' })
 
@@ -56,24 +62,48 @@ function read_snapshot(snapshot) {
   if (!Number.isInteger(snapshot?.tokens) || snapshot.tokens < 0 || typeof snapshot.summary !== 'string' || !Array.isArray(snapshot.message_ids)) return null
   const messages = snapshot.message_ids.map(id => sources.value.get(id))
   if (messages.some(message => typeof message?.content !== 'string')) return null
-  return { tokens: snapshot.tokens, summary: snapshot.summary, messages }
+  const summary_items = Array.isArray(snapshot.summary_items) ? snapshot.summary_items.map(item => ({
+    text: item.text,
+    sources: (item.source_message_ids ?? []).map(id => ({ id, message: sources.value.get(id) })),
+  })) : null
+  return { tokens: snapshot.tokens, summary: snapshot.summary, summary_items, messages }
 }
 
-const latest_comparison = computed(() => {
-  const messages = props.conversation?.messages ?? []
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]
+const records = computed(() => {
+  const result = []
+  for (const message of props.conversation?.messages ?? []) {
     const step = traceStep(message.run?.trace, 'context')
     if ((step?.compression_status ?? step?.status) !== 'compressed') continue
-    const before = read_snapshot(step.comparison?.before)
-    const after = read_snapshot(step.comparison?.after)
-    if (!before || !after) return null
-    const label = [method_name(step.compression_method ?? method.value), timestamp(message.created_at)].filter(Boolean).join(' · ')
-    return { before, after, label }
+    const date = timestamp(message.created_at)
+    const number = step.compressions ?? result.length + 1
+    result.push({ id: message.id, step, number, label: `第 ${number} 次${date ? ' · ' + date : ''}` })
   }
-  return null
+  return result.reverse()
+})
+const record_id = ref(null)
+const record = computed(() => records.value.find(item => item.id === record_id.value) ?? records.value[0])
+const record_before = computed(() => record.value?.step.before_tokens ?? memory.value?.before_tokens ?? 0)
+const record_after = computed(() => record.value?.step.after_tokens ?? memory.value?.after_tokens ?? 0)
+const record_scale = computed(() => Math.max(record_before.value, record_after.value, 1))
+const percentage = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
+const record_saving = computed(() => record_before.value > 0
+  ? percentage.format((record_before.value - record_after.value) / record_before.value)
+  : '—')
+const record_comparison = computed(() => {
+  const selected = record.value
+  const before = read_snapshot(selected?.step.comparison?.before)
+  const after = read_snapshot(selected?.step.comparison?.after)
+  if (!before || !after) return null
+  return { before, after, label: selected.label + ' · ' + method_name(selected.step.compression_method ?? method.value) }
 })
 const selected_comparison = ref(null)
+
+watch(() => props.compareId, id => {
+  if (id == null) return
+  record_id.value = id
+  if (record.value?.id === id) selected_comparison.value = record_comparison.value
+  emit('compared')
+}, { immediate: true })
 
 const covered = computed(() => {
   if (memory.value?.covered_message_id == null) return null
@@ -95,7 +125,7 @@ const context = computed(() => getStep('context'))
 const trace_method = computed(() => context.value.compression_method ?? method.value)
 const compression_status = computed(() => context.value.compression_status ?? context.value.status)
 const route = computed(() => live.value ? getStep('route').route : answerRoute(run.value))
-const title = computed(() => props.panel === 'trace' && route.value === 'chat' ? '回答过程' : titles[props.panel])
+const title = computed(() => titles[props.panel])
 const visibleBlocks = computed(() => blocks.filter(({ key }) => {
   if (key === 'route') return live.value || Boolean(route.value)
   if (key === 'rewrite' || key === 'retrieve') return route.value !== 'chat'
@@ -103,6 +133,24 @@ const visibleBlocks = computed(() => blocks.filter(({ key }) => {
 }))
 const retrieved = computed(() => retrievedChunks(traceData.value))
 const citations = computed(() => props.trace?.message?.citations ?? [])
+const source_items = computed(() => retrieved.value?.length ? retrieved.value : citations.value)
+const historical_tokens = computed(() => props.stream?.history_tokens ?? memory.value?.history_tokens ?? 0)
+const current_threshold = computed(() => props.stream?.params?.trigger_tokens ?? props.params.trigger_tokens)
+const budget_status = computed(() => {
+  if (live.value && context.value.compression_status === 'fallback') return '本轮已回退'
+  if (live.value && context.value.compression_status === 'compressed') return '本轮已压缩'
+  if (live.value && props.stream.steps.history_compress?.status === 'running' && props.stream.steps.history_check?.should_compress) return '压缩中'
+  return historical_tokens.value > current_threshold.value ? '超出阈值' : '阈值内'
+})
+const history_stages = computed(() => [
+  { key: 'history_check', label: '阈值检查' },
+  { key: 'history_split', label: '历史分段与近期窗口' },
+  { key: 'history_compress', label: trace_method.value === 'mem0' ? '提取、写入与召回' : '生成并合并摘要' },
+  { key: 'history_assemble', label: '组装历史上下文' },
+  { key: 'history_save', label: '保存本轮回答' },
+].map(stage => ({ ...stage, data: live.value ? props.stream.steps[stage.key] : context.value.pipeline?.[stage.key] })))
+const stage_status = { running: '进行中', done: '完成', skipped: '跳过', fallback: '回退', error: '失败' }
+const show_stages = computed(() => live.value || history_stages.value.some(stage => stage.data))
 const citedNumbers = computed(() => new Set(citations.value.map(source => Number(source.number))))
 const original = computed(() => props.trace?.question || getStep('rewrite').original_question || (live.value ? props.stream.question : ''))
 const rewritten = computed(() => run.value?.rewritten_question || getStep('rewrite').rewritten_question || getStep('rewrite').query)
@@ -116,7 +164,7 @@ const tokenNames = {
   input_tokens: '输入 token', output_tokens: '输出 token', total_tokens: '总 token',
   history_tokens: '历史 token', query_tokens: '问题 token', retrieval_tokens: '检索片段 token',
   context_tokens: '上下文 token', prompt_tokens: '提示词 token', completion_tokens: '回答 token',
-  summary: '摘要', compression: '记忆压缩', route: '分流与改写', rewrite: '改写', answer: '回答', total: '整轮合计',
+  summary: '摘要', compression: '历史压缩', route: '分流与改写', rewrite: '改写', answer: '回答', total: '整轮合计',
 }
 const tokenRows = computed(() => {
   const explicit = run.value?.tokens || {}
@@ -172,6 +220,12 @@ function reset() {
   settingsError.value = ''
   settingsSaved.value = false
 }
+
+function quick() {
+  Object.assign(settings, { trigger_tokens: 200, target_tokens: 150, keep_turns: 1 })
+  settingsError.value = ''
+  settingsSaved.value = false
+}
 </script>
 
 <template>
@@ -181,33 +235,64 @@ function reset() {
       <button class="button icon quiet" type="button" aria-label="关闭详情" @click="emit('close')">×</button>
     </div>
 
-    <nav v-if="panel === 'memory' || panel === 'trace'" class="inspector-tabs" aria-label="问答详情">
-      <button type="button" :aria-pressed="panel === 'memory'" @click="emit('panel', 'memory')">压缩详情</button>
-      <button type="button" :aria-pressed="panel === 'trace'" @click="emit('panel', 'trace')">{{ route === 'chat' ? '回答过程' : 'RAG 过程' }}</button>
+    <nav v-if="panel === 'trace' || panel === 'settings'" class="inspector-tabs" aria-label="会话详情">
+      <button type="button" @click="emit('panel', 'memory')">返回历史压缩</button>
     </nav>
 
     <div class="inspector-content">
       <template v-if="panel === 'memory'">
-        <p v-if="!conversation" class="panel-muted">选择会话后查看记忆。</p>
+        <p v-if="!conversation" class="panel-muted">选择会话后查看历史预算和压缩记录。</p>
         <template v-else>
-          <p class="panel-muted">记忆策略 · {{ method_name(method) }}</p>
-          <div class="panel-line">
-            <span>当前历史 <b>{{ count(stream?.history_tokens ?? memory?.history_tokens ?? 0) }}</b> token</span>
-            <span class="badge" :class="{ good: memory?.compressions }">{{ memory?.compressions ? '已压缩 ' + memory.compressions + ' 次' : '尚未压缩' }}</span>
-          </div>
-          <section class="panel-section">
-            <h3>最近一次成功压缩</h3>
-            <div class="metric-grid">
-              <div><span>压缩前</span><strong>{{ count(memory?.compressions ? memory.before_tokens : null) }}</strong><small>token</small></div>
-              <div><span>压缩后</span><strong>{{ count(memory?.compressions ? memory.after_tokens : null) }}</strong><small>token</small></div>
-              <div><span>保留问答</span><strong>{{ count(memory?.compressions ? memory.retained_turns : null) }}</strong><small>轮</small></div>
+          <section class="panel-section compression-card" aria-label="历史预算">
+            <div class="panel-line"><h3>历史预算</h3><span class="badge" :class="budget_status === '阈值内' ? 'good' : 'warning'">{{ budget_status }}</span></div>
+            <div class="history-total"><strong>{{ count(historical_tokens) }}</strong><span class="panel-muted">/ {{ count(current_threshold) }} token</span></div>
+            <div class="budget" role="meter" aria-label="历史 token 触发阈值" aria-valuemin="0" :aria-valuemax="current_threshold" :aria-valuenow="Math.min(historical_tokens, current_threshold)" :aria-valuetext="`${count(historical_tokens)} / ${count(current_threshold)} token`">
+              <i :style="{ width: Math.min(100, historical_tokens * 100 / current_threshold) + '%' }"></i>
             </div>
-            <button v-if="latest_comparison" class="button compact" type="button" @click="selected_comparison = latest_comparison">查看压缩前后对比</button>
-            <p v-else class="panel-muted">{{ memory?.compressions ? '最近一次压缩暂无完整上下文对照。' : '首次成功压缩并保存后可查看上下文对照。' }}</p>
-            <comparison v-if="selected_comparison" :item="selected_comparison" @close="selected_comparison = null" />
+            <div class="panel-line panel-muted"><span>目标 {{ count(stream?.params?.target_tokens ?? params.target_tokens) }} token</span><span>优先保留 {{ count(stream?.params?.keep_turns ?? params.keep_turns) }} 轮</span></div>
+            <div class="panel-line"><span class="panel-muted">压缩方式 · {{ method_name(method) }}</span><button class="button quiet compact" type="button" @click="emit('panel', 'settings')">调整参数</button></div>
           </section>
-          <section class="panel-section">
-            <div class="panel-line"><h3>{{ method === 'mem0' ? '最近注入的记忆' : '当前摘要' }}</h3><span class="badge">只读</span></div>
+
+          <section class="panel-section compression-card" aria-label="压缩记录">
+            <div class="panel-line"><h3>压缩记录</h3><span class="badge">{{ count(memory?.compressions ?? records.length) }} 次</span></div>
+            <template v-if="record || memory?.compressions">
+              <div class="panel-line panel-muted"><span>历史 token</span><strong>节省 {{ record_saving }}</strong></div>
+              <div class="record-meter"><span>压缩前</span><div class="bar before" aria-hidden="true"><span :style="{ width: record_before * 100 / record_scale + '%' }"></span></div><strong>{{ count(record_before) }}</strong></div>
+              <div class="record-meter"><span>压缩后</span><div class="bar" aria-hidden="true"><span :style="{ width: record_after * 100 / record_scale + '%' }"></span></div><strong>{{ count(record_after) }}</strong></div>
+              <div v-if="record" class="record-actions">
+                <select aria-label="选择压缩记录" :value="record.id" @change="record_id = Number($event.target.value)">
+                  <option v-for="entry in records" :key="entry.id" :value="entry.id">{{ entry.label }}</option>
+                </select>
+                <button v-if="record_comparison" class="button compact" type="button" @click="selected_comparison = record_comparison">前后对比</button>
+              </div>
+              <p v-if="!record_comparison" class="panel-muted">这次压缩暂无完整上下文对照。</p>
+            </template>
+            <p v-else class="panel-muted">首次压缩成功后可查看前后用量及完整上下文。</p>
+            <comparison v-if="selected_comparison" :item="selected_comparison" @close="selected_comparison = null" @jump="emit('jump', $event)" />
+          </section>
+
+          <section class="panel-section compression-card" aria-label="本轮压缩流程">
+            <div class="panel-line"><h3>本轮流程</h3><span v-if="live" class="badge warning">进行中</span></div>
+            <template v-if="show_stages">
+              <details v-for="stage in history_stages" :key="stage.key" class="history-stage">
+                <summary>
+                  <strong>{{ stage.label }}</strong>
+                  <span class="panel-muted">{{ stage_status[stage.data?.status] ?? '等待' }}</span>
+                  <small v-if="stage.data?.elapsed_ms != null" class="panel-muted mono">{{ duration(stage.data) }}</small>
+                </summary>
+                <p v-if="stage.key === 'history_check' && stage.data?.history_tokens != null" class="panel-muted">历史 {{ count(stage.data.history_tokens) }} / {{ count(stage.data.trigger_tokens) }} token，{{ stage.data.should_compress ? '触发压缩' : '阈值内' }}。</p>
+                <p v-if="stage.key === 'history_split' && stage.data?.retained_turns != null" class="panel-muted">保留 {{ count(stage.data.retained_turns) }} 轮，移出 {{ count(stage.data.evicted_message_ids?.length) }} 条消息。</p>
+                <p v-if="stage.key === 'history_compress' && stage.data?.summary_items_count != null" class="panel-muted">{{ count(stage.data.summary_items_count) }} 条记忆要点。</p>
+                <p v-if="stage.key === 'history_assemble' && stage.data?.history_tokens != null" class="panel-muted">带入 {{ count(stage.data.history_tokens) }} 个历史 token{{ stage.data.has_summary ? '，包含记忆要点。' : '。' }}</p>
+                <p v-if="stage.key === 'history_save' && stage.data?.history_tokens != null" class="panel-muted">保存后历史 {{ count(stage.data.history_tokens) }} token。</p>
+                <p v-if="stage.data?.warning" class="panel-muted">{{ stage.data.warning }}</p>
+              </details>
+            </template>
+            <p v-else class="panel-muted">{{ run ? '此轮未保存逐阶段记录。' : '发送消息后查看历史准备和保存进度。' }}</p>
+          </section>
+
+          <section class="panel-section compression-card">
+            <h3>{{ method === 'mem0' ? '最近注入的记忆' : '当前摘要' }}</h3>
             <p class="panel-muted">覆盖范围 · {{ covered || '暂无' }}</p>
             <ul v-if="items?.length" class="memory-items">
               <li v-for="(item, index) in items" :key="item.text + ':' + index">
@@ -243,7 +328,7 @@ function reset() {
       </template>
 
       <template v-else-if="panel === 'trace'">
-        <p class="panel-muted">记忆策略 · {{ method_name(trace_method) }}</p>
+        <p class="panel-muted">压缩方式 · {{ method_name(trace_method) }}</p>
         <p v-if="!run && !live" class="panel-muted">提交问题后可查看当轮过程。</p>
         <template v-else>
           <div class="panel-line trace-status">
@@ -325,23 +410,28 @@ function reset() {
 
       <template v-else-if="panel === 'retrieval'">
         <div class="panel-line">
-          <span class="panel-muted">共 {{ count(retrieved?.length ?? 0) }} 条<span v-if="!live"> · 回答引用 {{ count(citations.length) }} 条</span></span>
-          <button class="button quiet compact" type="button" @click="emit('panel', 'trace')">查看 RAG 过程</button>
+          <span class="panel-muted">共 {{ count(source_items.length) }} 条<span v-if="!live"> · 回答引用 {{ count(citations.length) }} 条</span></span>
+          <button v-if="run || live" class="button quiet compact" type="button" @click="emit('panel', 'trace')">本轮过程</button>
         </div>
-        <p v-if="!retrieved?.length" class="panel-muted">{{ live && !retrieved ? '等待检索结果。' : '本轮未召回任何文档片段。' }}</p>
+        <p v-if="!source_items.length" class="panel-muted">{{ live && !retrieved ? '等待检索结果。' : '本轮暂无资料来源。' }}</p>
         <ol v-else class="retrieval-list">
-          <li v-for="(item, index) in retrieved" :key="item.chunk_id ?? index" class="retrieval-card">
-            <div class="panel-line">
-              <h3>{{ documentName(item) }}</h3>
-              <span class="badge" :class="{ good: !live && wasCited(item) }">{{ live ? '引用待确认' : wasCited(item) ? '已引用' : '未引用' }}</span>
-            </div>
-            <div class="retrieval-meta panel-muted">
-              <span>召回顺序 {{ index + 1 }}</span>
-              <span v-if="item.version_number != null">版本 {{ item.version_number }}</span>
-              <span v-if="chunkLocation(item)">{{ chunkLocation(item) }}</span>
-              <span v-if="Number.isFinite(item.score)">相似度 <b class="mono">{{ item.score.toFixed(3) }}</b></span>
-            </div>
-            <blockquote class="source-text">{{ item.text || item.content || '暂无保存的片段原文。' }}</blockquote>
+          <li v-for="(item, index) in source_items" :key="item.chunk_id ?? index">
+            <details class="retrieval-card" name="retrieved-chunks">
+              <summary>
+                <strong>{{ documentName(item) }}</strong><span class="badge" :class="{ good: !live && wasCited(item) }">{{ live ? '引用待确认' : wasCited(item) ? '已引用' : '已召回' }}</span>
+                <span class="retrieval-meta panel-muted">
+                  <span v-if="chunkLocation(item)">{{ chunkLocation(item) }}</span>
+                  <span v-if="item.version_number != null">版本 {{ item.version_number }}</span>
+                  <span v-if="citeStatus(item)" class="badge warning">{{ citeStatus(item) }}</span>
+                </span>
+                <span v-if="item.text || item.content" class="source-preview">{{ item.text || item.content }}</span>
+              </summary>
+              <div v-if="retrieved?.length" class="retrieval-meta panel-muted">
+                <span>召回顺序 {{ index + 1 }}</span>
+                <span v-if="Number.isFinite(item.score)">相似度 <b class="mono">{{ item.score.toFixed(3) }}</b></span>
+              </div>
+              <blockquote class="source-text">{{ item.text || item.content || '暂无保存的片段原文。' }}</blockquote>
+            </details>
           </li>
         </ol>
       </template>
@@ -350,12 +440,11 @@ function reset() {
         <p class="panel-muted">应用于本会话的后续提问</p>
         <form class="settings-form" @submit.prevent="submit" @input="settingsSaved = false; settingsError = ''">
           <fieldset>
-            <legend>知识检索</legend>
-            <label class="form-field">召回片段上限 <span class="panel-muted">top_k</span><input v-model.number="settings.top_k" type="number" required min="1" max="20"></label>
-            <label class="check-field"><input v-model="settings.rewrite" type="checkbox">启用追问改写</label>
-          </fieldset>
-          <fieldset>
-            <legend>{{ method_name(method) }}</legend>
+            <legend>历史压缩 · {{ method_name(method) }}</legend>
+            <div class="row preset-options">
+              <button class="button compact" type="button" @click="reset">标准配置</button>
+              <button class="button compact" type="button" @click="quick">快速触发</button>
+            </div>
             <div class="budget" aria-hidden="true"><i :style="{ width: budgetFill + '%' }"></i><b :style="{ left: budgetTarget + '%' }"></b></div>
             <p class="panel-muted">当前历史 {{ count(memory?.history_tokens ?? 0) }} token</p>
             <div class="settings-grid">
@@ -364,9 +453,14 @@ function reset() {
             </div>
             <label class="form-field">优先保留最近问答 <span class="panel-muted">轮</span><input v-model.number="settings.keep_turns" type="number" required min="1" max="12"></label>
           </fieldset>
+          <details class="compression-card settings-sources">
+            <summary>资料检索</summary>
+            <label class="form-field">召回片段上限 <span class="panel-muted">top_k</span><input v-model.number="settings.top_k" type="number" required min="1" max="20"></label>
+            <label class="check-field"><input v-model="settings.rewrite" type="checkbox">启用追问改写</label>
+          </details>
           <p v-if="settingsError" class="error-text" role="alert">{{ settingsError }}</p>
           <p v-if="settingsSaved" class="saved-text" role="status">已应用</p>
-          <div class="settings-actions"><button class="button" type="button" @click="reset">恢复默认</button><button class="button primary" type="submit">应用参数</button></div>
+          <div class="settings-actions"><button class="button primary" type="submit">应用参数</button></div>
         </form>
       </template>
 
@@ -378,7 +472,7 @@ function reset() {
           </div>
           <p v-if="location(citation)" class="panel-muted">{{ location(citation) }}</p>
           <blockquote class="source-text">{{ citation.text || citation.content || '暂无原文片段。' }}</blockquote>
-          <button v-if="citationBack" class="button" type="button" @click="emit('panel', citationBack)">返回回答过程</button>
+          <button v-if="citationBack" class="button" type="button" @click="emit('panel', citationBack)">返回{{ titles[citationBack] }}</button>
         </section>
       </template>
 

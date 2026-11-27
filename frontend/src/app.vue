@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from './api.js'
 import chat from './chat.vue'
 import documents from './documents.vue'
@@ -17,6 +17,8 @@ const {
 const view = ref('chat')
 const chatview = ref(null)
 const panel = ref('')
+const compare_id = ref(null)
+const wide = window.matchMedia('(min-width: 1030px)')
 const navOpen = ref(false)
 const archiveView = ref(false)
 const selectedTrace = ref(null)
@@ -48,14 +50,42 @@ const latestTrace = computed(() => {
 
 function closePanel() {
   panel.value = ''
+  compare_id.value = null
   ++previewRequest
   preview.value = { id: null, item: null, loading: false, error: '' }
 }
 
 function showView(next) {
-  if (next !== view.value) closePanel()
+  if (next === view.value) return
+  closePanel()
   view.value = next
+  selectedTrace.value = null
+  if (next === 'chat' && sessionId.value != null && wide.matches) panel.value = 'memory'
 }
+
+function showPanel(next) {
+  if (next === 'memory') selectedTrace.value = null
+  panel.value = next
+}
+
+function toggleMemory() {
+  if (panel.value === 'memory') closePanel()
+  else showPanel('memory')
+}
+
+function compare(id) {
+  showPanel('memory')
+  compare_id.value = id
+}
+
+function sync_layout(event) {
+  if (view.value !== 'chat' || sessionId.value == null) return
+  if (event.matches && !panel.value) showPanel('memory')
+  else if (!event.matches && panel.value === 'memory') closePanel()
+}
+
+onMounted(() => wide.addEventListener('change', sync_layout))
+onUnmounted(() => wide.removeEventListener('change', sync_layout))
 
 function closeOverlay() {
   navOpen.value = false
@@ -68,10 +98,11 @@ watch(libraryId, () => {
   closePanel()
 })
 
-watch(sessionId, () => {
+watch(sessionId, id => {
   selectedTrace.value = null
   selectedCitation.value = null
   if (panel.value && panel.value !== 'document') closePanel()
+  if (id != null && view.value === 'chat' && wide.matches) panel.value = 'memory'
 })
 
 watch([() => selectedSession.value?.id, () => selectedSession.value?.archived], ([id, archived]) => {
@@ -107,7 +138,7 @@ function openRetrieval(trace) {
 }
 
 function openCitation(citation) {
-  citationBack.value = panel.value === 'trace' ? 'trace' : ''
+  citationBack.value = ['trace', 'retrieval', 'memory'].includes(panel.value) ? panel.value : ''
   selectedCitation.value = citation
   panel.value = 'citation'
 }
@@ -224,12 +255,14 @@ async function retry(id) {
       <div class="brand">
         <button class="button icon navigation-toggle" type="button" aria-label="知识库和会话" :aria-expanded="navOpen" @click="navOpen = !navOpen; if (navOpen) closePanel()">☰</button>
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span>RAG 会话记忆压缩</span>
+        <span>上下文工作台</span>
       </div>
       <span class="mast-status"><i :class="{ offline: errors.libraries, waiting: loading.libraries }"></i>{{ errors.libraries ? '连接异常' : loading.libraries ? '连接中' : '本地工作台' }}</span>
     </header>
 
     <aside class="navigation" aria-label="知识库和会话">
+      <button v-if="!library && !loading.libraries && !errors.libraries" class="button primary new-session" type="button" @click="openAction('libraryCreate')">＋ 新建知识库</button>
+      <button v-else class="button primary new-session" type="button" :disabled="readonly" @click="openAction('sessionCreate')">＋ 新建会话</button>
       <div class="library-tools">
         <div class="section-line">
           <label for="library">知识库</label>
@@ -245,8 +278,6 @@ async function retry(id) {
         <div v-if="errors.libraries" class="side-status" role="alert">
           {{ errors.libraries }} <button class="button quiet compact" type="button" @click="loadLibraries">重试</button>
         </div>
-        <button v-if="!library && !loading.libraries && !errors.libraries" class="button primary new-session" type="button" @click="openAction('libraryCreate')">＋ 新建知识库</button>
-        <button v-else class="button primary new-session" type="button" :disabled="readonly" @click="openAction('sessionCreate')">＋ 新建会话</button>
       </div>
 
       <div class="session-tools">
@@ -270,8 +301,8 @@ async function retry(id) {
     </aside>
 
     <nav class="toolbar" aria-label="工作台" :class="{ 'chat-toolbar': view === 'chat' }">
-      <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">问答</button>
-      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">文档</button>
+      <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">会话</button>
+      <button type="button" :aria-pressed="view === 'documents'" @click="showView('documents')">资料</button>
     </nav>
 
     <main class="workspace">
@@ -289,12 +320,14 @@ async function retry(id) {
         :error="chatIssue"
         :retry-label="chatRetryLabel"
         :busy="Boolean(stream)"
+        :memory-open="panel === 'memory'"
         @ask="ask"
-        @memory="selectedTrace = null; panel = 'memory'"
+        @memory="toggleMemory"
         @params="panel = 'settings'"
         @trace="openTrace"
         @retrieval="openRetrieval"
         @citation="openCitation"
+        @compare="compare"
         @documents="showView('documents')"
         @create="openAction(library ? 'sessionCreate' : 'libraryCreate')"
         @refresh="refreshChat"
@@ -323,6 +356,7 @@ async function retry(id) {
       v-if="panel"
       :key="panel"
       :panel="panel"
+      :compare-id="compare_id"
       :params="params"
       :conversation="conversation"
       :trace="selectedTrace || (stream?.conversation_id === sessionId ? null : latestTrace)"
@@ -333,10 +367,11 @@ async function retry(id) {
       :documents="files"
       :documents-loaded="libraryId != null && !loading.documents && !errors.documents"
       @close="closePanel"
-      @panel="panel = $event"
+      @panel="showPanel"
       @apply-params="saveParams"
       @citation="openCitation"
       @jump="jump"
+      @compared="compare_id = null"
       @retry-preview="openDocument(preview.id)"
     />
 
@@ -354,13 +389,13 @@ async function retry(id) {
           <input ref="nameField" v-model="name" maxlength="120" :required="action.kind !== 'sessionCreate'" autocomplete="off" :placeholder="action.kind === 'sessionCreate' ? '留空时使用首个问题作为标题' : ''" :disabled="actionBusy">
         </label>
         <label v-if="action.kind === 'sessionCreate'" class="form-field">
-          记忆策略
+          压缩方式
           <select v-model="method" :disabled="actionBusy">
             <option value="rolling">滚动摘要</option>
             <option value="mem0">Mem0</option>
           </select>
         </label>
-        <p v-else-if="action.kind === 'sessionEdit'" class="panel-muted">记忆策略 · {{ method_name(action.item.compression_method) }}</p>
+        <p v-else-if="action.kind === 'sessionEdit'" class="panel-muted">压缩方式 · {{ method_name(action.item.compression_method) }}</p>
         <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
         <div class="dialog-actions">
           <button v-if="actionEdit" class="button" type="button" :disabled="actionBusy || (!actionLibrary && library?.archived)" @click="runAction('archive')">{{ action.item.archived ? '恢复' : '归档' }}{{ actionLibrary ? '知识库' : '会话' }}</button>

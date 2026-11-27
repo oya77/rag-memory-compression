@@ -173,7 +173,37 @@ def test_invalid_or_uncovered_sources_roll_back_the_whole_compression(monkeypatc
 
     assert prepared.trace["status"] == "fallback"
     assert prepared.memory == state
-    assert prepared.usage["input_tokens"] == 330
+    assert prepared.usage["input_tokens"] == 660
+    assert prepared.usage["output_tokens"] == 16
+
+
+def test_rolling_retries_invalid_source_once_and_counts_both_model_calls(monkeypatch):
+    attempts = []
+    responses = iter([
+        _result(("代号为蓝杉。", [3]), input_tokens=330, output_tokens=8),
+        _result(("代号为蓝杉。", [1]), input_tokens=360, output_tokens=7),
+    ])
+
+    async def complete(messages, *, purpose):
+        assert purpose == "summary"
+        attempts.append(messages)
+        return next(responses)
+
+    monkeypatch.setattr(model, "complete", complete)
+    messages = _history(("最初代号为蓝杉。" + "甲" * 300, "已确认"), ("近期问题", "近期回答"))
+    params = AskParams(trigger_tokens=200, target_tokens=100, keep_turns=1)
+
+    prepared = asyncio.run(prepare_history(messages, MemoryState(), params))
+
+    assert prepared.trace["status"] == "compressed"
+    assert prepared.memory.covered_message_id == 2
+    assert prepared.memory.summary_items == [{"text": "代号为蓝杉。", "source_message_ids": [1]}]
+    assert prepared.trace["retained_message_ids"] == [3, 4]
+    assert prepared.usage == {"input_tokens": 690, "output_tokens": 15}
+    assert len(attempts) == 2
+    assert len(attempts[1]) == len(attempts[0]) == 2
+    assert attempts[1][-1]["content"].startswith(attempts[0][-1]["content"])
+    assert attempts[1][-1]["content"] != attempts[0][-1]["content"]
 
 
 def test_summary_budget_drops_an_entire_item_and_its_sources(monkeypatch):
