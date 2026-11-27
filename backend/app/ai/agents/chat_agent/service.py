@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.llm.providers import dashscope as model
 from app.ai.memory.short_term import history as memory
 from app.ai.prompts.qa import answer_prompt, chat_prompt, route_prompt
-from app.ai.rag.generation.evidence import answer_citations, answer_input
+from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
 from app.core import config
 from app.core.exceptions.errors import BusinessError
 from app.core.logging import get_logger
@@ -253,6 +253,16 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             first_delta_ms = _elapsed(started)
             yield _event("delta", {"text": answer})
 
+        citation_review = None
+        if chunks:
+            reviewed_at = perf_counter()
+            repaired = await repair_citations(answer, chunks, question=question, query=query)
+            if repaired.attempted or repaired.text != answer:
+                citation_review = {"elapsed_ms": _elapsed(reviewed_at), "used_model": repaired.attempted,
+                                   "changed": repaired.text != answer}
+            answer = repaired.text
+            input_tokens = _sum_usage([input_tokens, repaired.input_tokens])
+            output_tokens = _sum_usage([output_tokens, repaired.output_tokens])
         citations = answer_citations(answer, chunks)
         trace["answer"] = {
             "status": "done",
@@ -260,6 +270,8 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             "model": config.chat_model() if direct or chunks else None,
             "citation_count": len(citations),
         }
+        if citation_review:
+            trace["answer"]["citation_review"] = citation_review
         trace["total_ms"] = _elapsed(started)
         trace["first_delta_ms"] = first_delta_ms
         yield _step("answer", "done", trace["answer"])

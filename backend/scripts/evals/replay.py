@@ -7,7 +7,7 @@ from time import perf_counter
 
 from app.ai.agents.chat_agent import service as qa
 from app.ai.prompts.qa import answer_prompt, chat_prompt
-from app.ai.rag.generation.evidence import answer_citations, answer_input
+from app.ai.rag.generation.evidence import answer_citations, answer_input, repair_citations
 from app.ai.llm.providers import dashscope as model
 from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history, prepare_history
 from app.ai.rag.ingestion.parsing import parse_document
@@ -88,6 +88,11 @@ async def _model_answer(turn: Turn, route: str, history: list[dict], chunks: lis
     answer = "".join(pieces)
     if not answer.strip():
         raise RuntimeError("模型未返回有效回答")
+    if route == "knowledge" and chunks:
+        repaired = await repair_citations(answer, chunks, question=turn.user, query=turn.user)
+        answer = repaired.text
+        for key in usage:
+            usage[key] = qa._sum_usage([usage[key], getattr(repaired, key)])
     return {"answer": answer, "answer_usage": usage, "ttft_ms": ttft}
 
 
