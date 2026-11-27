@@ -45,11 +45,13 @@ const memory = computed(() => stream.value?.memory ?? props.conversation?.memory
 const tokens = computed(() => stream.value?.history_tokens ?? memory.value?.history_tokens ?? null)
 const trigger = computed(() => props.params.trigger_tokens)
 const compressions = computed(() => memory.value?.compressions ?? 0)
+const pending = computed(() => !sending.value && !archived.value && tokens.value > trigger.value)
 const compression = computed(() => {
   if (stream.value?.phase === 'compress') return '压缩中'
   if (stream.value?.steps?.context?.compression_status === 'compressed') return '本轮已压缩'
   if (stream.value?.steps?.context?.compression_status === 'fallback') return '本轮压缩回退'
   if (stream.value?.phase === 'context' && tokens.value > trigger.value) return '压缩中'
+  if (pending.value) return '下一轮压缩'
   if (compressions.value) return `已压缩 ${count(compressions.value)} 次`
   return '尚未压缩'
 })
@@ -156,7 +158,7 @@ onMounted(() => {
           <span> / {{ count(trigger) }} token</span>
         </span>
         <progress v-if="tokens != null" class="history-progress" :value="tokens" :max="trigger" aria-hidden="true"></progress>
-        <span class="compression" :class="{ compressed: compressions }">{{ compression }}</span>
+        <span class="compression" :class="{ compressed: compressions, pending }">{{ compression }}</span>
       </button>
       <button type="button" class="button settings" @click="emit('params')">
         <span class="sliders" aria-hidden="true"></span>参数设置
@@ -336,6 +338,7 @@ onMounted(() => {
 .history-progress::-moz-progress-bar { background: var(--accent); }
 .compression { color: var(--muted); }
 .compression.compressed { color: var(--good); }
+.compression.pending { color: var(--warning); }
 .sliders {
   width: 13px;
   height: 12px;

@@ -44,6 +44,7 @@ def main() -> int:
     if args.repeats < 1 or args.jobs < 1:
         parser.error("--repeats 和 --jobs 必须为正整数")
     from app.core import config
+    from app.modules.conversation.schemas import AskParams
 
     run_id = uuid4().hex
     output = (args.output or Path(gettempdir()) / "githubpro-evals" / run_id).resolve()
@@ -64,6 +65,7 @@ def main() -> int:
         "golden_version": golden.version, "mode": args.mode, "strategies": names, "repeats": args.repeats,
         "cases": [case.id for case in cases], "chat_model": config.chat_model(), "auxiliary_model": config.auxiliary_model(),
         "embedding_model": config.embedding_model(), "tokenizer": config.tokenizer_name(),
+        "ask_params": AskParams().model_dump(),
     })
     records = []
     expected_turns = {

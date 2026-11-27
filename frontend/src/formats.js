@@ -1,8 +1,8 @@
 export const defaults = {
   top_k: 5,
   rewrite: true,
-  trigger_tokens: 6000,
-  target_tokens: 3000,
+  trigger_tokens: 4000,
+  target_tokens: 2000,
   keep_turns: 4,
 }
 

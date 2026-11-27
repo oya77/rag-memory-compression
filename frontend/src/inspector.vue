@@ -1,6 +1,7 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
 import { answerRoute, count, defaults, documentName, location, method_name, retrievedChunks, routeName, traceStep } from './formats.js'
+import comparison from './comparison.vue'
 
 const props = defineProps({
   panel: { type: String, required: true },
@@ -50,6 +51,29 @@ function timestamp(value) {
   const date = new Date(value)
   return value && !Number.isNaN(date.valueOf()) ? clock.format(date) : ''
 }
+
+function read_snapshot(snapshot) {
+  if (!Number.isInteger(snapshot?.tokens) || snapshot.tokens < 0 || typeof snapshot.summary !== 'string' || !Array.isArray(snapshot.message_ids)) return null
+  const messages = snapshot.message_ids.map(id => sources.value.get(id))
+  if (messages.some(message => typeof message?.content !== 'string')) return null
+  return { tokens: snapshot.tokens, summary: snapshot.summary, messages }
+}
+
+const latest_comparison = computed(() => {
+  const messages = props.conversation?.messages ?? []
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    const step = traceStep(message.run?.trace, 'context')
+    if ((step?.compression_status ?? step?.status) !== 'compressed') continue
+    const before = read_snapshot(step.comparison?.before)
+    const after = read_snapshot(step.comparison?.after)
+    if (!before || !after) return null
+    const label = [method_name(step.compression_method ?? method.value), timestamp(message.created_at)].filter(Boolean).join(' · ')
+    return { before, after, label }
+  }
+  return null
+})
+const selected_comparison = ref(null)
 
 const covered = computed(() => {
   if (memory.value?.covered_message_id == null) return null
@@ -172,12 +196,15 @@ function reset() {
             <span class="badge" :class="{ good: memory?.compressions }">{{ memory?.compressions ? '已压缩 ' + memory.compressions + ' 次' : '尚未压缩' }}</span>
           </div>
           <section class="panel-section">
-            <h3>最近一次压缩</h3>
+            <h3>最近一次成功压缩</h3>
             <div class="metric-grid">
               <div><span>压缩前</span><strong>{{ count(memory?.compressions ? memory.before_tokens : null) }}</strong><small>token</small></div>
               <div><span>压缩后</span><strong>{{ count(memory?.compressions ? memory.after_tokens : null) }}</strong><small>token</small></div>
               <div><span>保留问答</span><strong>{{ count(memory?.compressions ? memory.retained_turns : null) }}</strong><small>轮</small></div>
             </div>
+            <button v-if="latest_comparison" class="button compact" type="button" @click="selected_comparison = latest_comparison">查看压缩前后对比</button>
+            <p v-else class="panel-muted">{{ memory?.compressions ? '最近一次压缩暂无完整上下文对照。' : '首次成功压缩并保存后可查看上下文对照。' }}</p>
+            <comparison v-if="selected_comparison" :item="selected_comparison" @close="selected_comparison = null" />
           </section>
           <section class="panel-section">
             <div class="panel-line"><h3>{{ method === 'mem0' ? '最近注入的记忆' : '当前摘要' }}</h3><span class="badge">只读</span></div>

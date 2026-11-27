@@ -32,6 +32,8 @@ def _result(*items, input_tokens=330, output_tokens=8):
 
 
 def test_compression_starts_above_threshold_and_preserves_recent_turns(monkeypatch):
+    params = AskParams()
+    assert (params.trigger_tokens, params.target_tokens, params.keep_turns) == (4000, 2000, 4)
     calls = []
 
     async def complete(messages, *, purpose):
@@ -39,10 +41,9 @@ def test_compression_starts_above_threshold_and_preserves_recent_turns(monkeypat
         return _result(("当前仅使用 2026 版资料。", [3]), input_tokens=6200, output_tokens=20)
 
     monkeypatch.setattr(model, "complete", complete)
-    base = (("旧条件：2025 版。" + "甲" * 5900, "旧条件已确认。"), ("改用 2026 版。", "新条件已确认。"))
+    base = (("旧条件：2025 版。" + "甲" * 3900, "旧条件已确认。"), ("改用 2026 版。", "新条件已确认。"))
     recent = tuple((f"近期问题 {i}", f"近期回答 {i}") for i in range(4))
-    padding = 6000 - sum(len(part) for turn in (*base, *recent) for part in turn)
-    params = AskParams()
+    padding = params.trigger_tokens - sum(len(part) for turn in (*base, *recent) for part in turn)
 
     threshold = _history((base[0][0] + "甲" * padding, base[0][1]), base[1], *recent)
     exact = asyncio.run(prepare_history(threshold, MemoryState(), params))
@@ -68,9 +69,9 @@ def test_compression_starts_above_threshold_and_preserves_recent_turns(monkeypat
     ]
     assert compressed.trace["retained_message_ids"] == list(range(5, 13))
     assert compressed.memory.covered_message_id == 4
-    assert compressed.memory.before_tokens == 6001
+    assert compressed.memory.before_tokens == params.trigger_tokens + 1
     assert compressed.memory.after_tokens == sum(len(item["content"]) for item in compressed.messages)
-    assert compressed.memory.after_tokens <= 3000
+    assert compressed.memory.after_tokens <= params.target_tokens
     assert compressed.memory.retained_turns == 4
     assert compressed.memory.compressions == 1
     assert compressed.usage["input_tokens"] == 6200

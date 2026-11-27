@@ -190,6 +190,19 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             "elapsed_ms": _elapsed(step_started),
             "model": config.auxiliary_model() if prepared.trace["status"] != "unchanged" else None,
         }
+        if prepared.trace["status"] == "compressed":
+            trace["context"]["comparison"] = {
+                "before": {
+                    "tokens": prepared.trace["before_tokens"],
+                    "summary": context.memory.summary,
+                    "message_ids": [message.id for message in context.messages],
+                },
+                "after": {
+                    "tokens": prepared.trace["after_tokens"],
+                    "summary": prepared.memory.summary,
+                    "message_ids": prepared.trace["retained_message_ids"],
+                },
+            }
         context_status = "fallback" if prepared.trace["status"] == "fallback" else "done"
         yield _step("context", context_status, {
             **trace["context"], "compression_status": prepared.trace["status"],
