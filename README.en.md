@@ -200,7 +200,7 @@ The Shanghai Library reader-services dataset contains **10 documents, 12 convers
 
 ## License
 
-A project license is pending.
+The project's original source code is licensed under the [MIT License](./LICENSE). Third-party materials and excerpts in the evaluation dataset are subject to their source terms or permission from the relevant rights holders. [Dataset sources and permissions](./docs/上海图书馆读者服务咨询场景.md#资料来源与授权范围)
 
 ## Acknowledgments
 
