@@ -35,6 +35,12 @@ async def update_knowledge_base(kb_id: int, payload: KnowledgeBasePatch, db: db_
     return ok(await service.update_knowledge_base(db, kb_id, payload))
 
 
+@router.delete("/knowledge-bases/{kb_id}")
+async def remove_knowledge_base(kb_id: int, db: db_dep):
+    await service.remove_knowledge_base(db, kb_id)
+    return ok()
+
+
 @router.get("/knowledge-bases/{kb_id}/documents")
 async def list_documents(kb_id: int, db: db_dep):
     return ok(await service.list_documents(db, kb_id))

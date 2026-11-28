@@ -89,6 +89,15 @@ export function useWorkbench() {
       const items = await api.listAllConversations()
       if (request !== requests.sessions) return
       sessions.value = items
+      if (!items.length) {
+        for (const id of Object.keys(paramsBySession)) delete paramsBySession[id]
+        for (const key of Object.keys(seenSessions)) delete seenSessions[key]
+        remember('params', {})
+        remember('sessions', {})
+        remember('session', null)
+        sessionId.value = null
+        conversation.value = null
+      }
       if (select && sessionId.value == null) {
         const remembered = [recalled('session'), seenSessions.direct, seenSessions[recalled('library')]]
         const saved = remembered.map(id => items.find(item => item.id === id)).find(Boolean)
@@ -163,6 +172,8 @@ export function useWorkbench() {
       ++requests.sessions
       loading.sessions = false
       errors.sessions = ''
+      delete paramsBySession[item.id]
+      remember('params', paramsBySession)
       sessions.value = [item, ...sessions.value.filter(session => session.id !== item.id)]
       await selectSession(item.id, item)
       notify('会话已创建')
@@ -215,24 +226,32 @@ export function useWorkbench() {
         notify('会话压缩方式已更新')
         return null
       }
-      const data = await api.compressConversation(id, { ...params.value })
+      const data = await api.compressConversation(id, { ...params.value }, method)
+      if (data.compression_method) {
+        sessions.value = sessions.value.map(item => item.id === id ? { ...item, compression_method: data.compression_method } : item)
+      }
       if (sessionId.value === id && conversation.value?.id === id) {
         ++requests.conversation
         loading.conversation = false
-        conversation.value = { ...conversation.value, memory: data.memory ?? conversation.value.memory, token_usage: data.token_usage ?? conversation.value.token_usage }
+        conversation.value = {
+          ...conversation.value,
+          compression_method: data.compression_method ?? conversation.value.compression_method,
+          memory: data.memory ?? conversation.value.memory,
+          token_usage: data.token_usage ?? conversation.value.token_usage,
+        }
         if (data.report) reports.items = [data.report, ...reports.items.filter(item => item.id !== data.report.id)]
       }
-      return data.report
+      return { report: data.report }
     } catch (error) {
       operation.value.error = error.message
-      return null
+      return kind === 'compress' ? { error: error.message } : null
     } finally {
       operation.value.busy = false
     }
   }
 
   async function ask(question) {
-    if (stream.value || operationBusy.value || loading.sessionCreate) return
+    if (stream.value || currentOperation.value?.busy || loading.sessionCreate) return
     const id = sessionId.value
     if (!conversation.value || conversation.value.archived || knowledgeState.value !== 'active') return
     delete askErrors[id]
@@ -295,12 +314,13 @@ export function useWorkbench() {
         }
       }
     }
+    return completed?.message?.id
   }
 
   function refreshLibrariesAndSources() {
     void loadLibraries()
     const id = sessionId.value
-    if (knowledge_ids(conversation.value ?? selectedSession.value).length && !loading.conversation && stream.value?.conversation_id !== id && !operationBusy.value) void loadConversation(id, true)
+    if (knowledge_ids(conversation.value ?? selectedSession.value).length && !loading.conversation && stream.value?.conversation_id !== id && !currentOperation.value?.busy) void loadConversation(id, true)
   }
 
   onMounted(() => {

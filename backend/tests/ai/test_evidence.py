@@ -32,7 +32,7 @@ def test_adds_confirmed_source_to_missing_field_using_one_call(monkeypatch):
     result = _repair(answer, chunks)
     assert result == evidence.CitationRepair("册数：5 [1]\n借阅期：28天 [1]", 240, 24, True)
     assert len(calls) == 1
-    assert calls[0]["lines"] == [{"id": "1", "text": "册数：5"}]
+    assert calls[0]["lines"] == [{"id": "1", "text": "册数：5"}, {"id": "2", "text": "借阅期：28天 [1]"}]
     assert calls[0]["answer"] == answer
     assert calls[0]["search_query"] == "普通图书借阅"
 
@@ -42,13 +42,19 @@ def test_adds_confirmed_source_to_missing_field_using_one_call(monkeypatch):
     ("自习区最多预约90分钟 [1]，资料没有说明会员年费 [2]。", "自习区最多预约90分钟 [1]，资料没有说明会员年费。"),
     ("会员年费：未明确 [1]。\r\n少儿图书不可续借。[2]", "会员年费：未明确。\r\n少儿图书不可续借。[2]"),
 ])
-def test_strips_only_clear_evidence_gap_citations_without_model_call(monkeypatch, answer, cleaned):
-    async def complete(*args, **kwargs):
-        pytest.fail("明确缺证或已有出处的分句不应调用模型")
+def test_strips_clear_evidence_gap_citations_before_review(monkeypatch, answer, cleaned):
+    calls = []
+
+    async def complete(messages, *, purpose):
+        calls.extend(json.loads(messages[-1]["content"])["lines"])
+        return ModelResult("{}")
 
     monkeypatch.setattr(evidence.model, "complete", complete)
     chunks = [_chunk(number, f"主题 {number} 对应的原文") for number in range(1, 5)]
-    assert _repair(answer, chunks) == evidence.CitationRepair(cleaned)
+    result = _repair(answer, chunks)
+    assert result.text == cleaned
+    assert result.attempted is ("自习区" in answer or "少儿图书" in answer)
+    assert all("充电宝" not in line["text"] and "会员年费" not in line["text"] for line in calls)
 
 
 def test_cites_supported_negative_and_preserves_markdown_and_punctuation(monkeypatch):
@@ -91,3 +97,27 @@ def test_provider_failure_keeps_local_cleanup_and_unknown_usage(monkeypatch):
     monkeypatch.setattr(evidence.model, "complete", complete)
     result = _repair("册数：5 [99]\n资料未提供年费 [1]。", [_chunk(1, "普通图书限借五册。")])
     assert result == evidence.CitationRepair("册数：5\n资料未提供年费。", None, None, True)
+
+
+@pytest.mark.parametrize(("replacement", "expected"), [
+    ('[{"number":2,"quote":"隔天即可获得远程访问权限"}]', "刷码入馆后隔天可使用远程访问权限 [2]。"),
+    ("[]", "刷码入馆后隔天可使用远程访问权限。"),
+])
+def test_replaces_valid_but_wrong_citation_with_quoted_source(monkeypatch, replacement, expected):
+    async def complete(messages, *, purpose):
+        assert purpose == "citation"
+        return ModelResult('{"1":' + replacement + '}')
+
+    monkeypatch.setattr(evidence.model, "complete", complete)
+    answer = "刷码入馆后隔天可使用远程访问权限 [1]。"
+    chunks = [_chunk(1, "刷码进馆可以在东馆办理。"), _chunk(2, "隔天即可获得远程访问权限。")]
+    assert _repair(answer, chunks).text == expected
+
+
+@pytest.mark.parametrize(("answer", "evidence_text", "expected"), [
+    ("隔天零点起开通。", "完成操作后隔天即可开通。", "隔天开通。"),
+    ("次日（即24小时后）可以用。", "次日可以用。", "次日可以用。"),
+    ("次日 9:30 开放。", "次日9:30开始开放。", "次日 9:30 开放。"),
+])
+def test_next_day_claims_preserve_documented_precision(answer, evidence_text, expected):
+    assert evidence.limit_time_precision(answer, [_chunk(1, evidence_text)]) == expected

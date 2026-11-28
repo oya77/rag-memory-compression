@@ -3,7 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import chat from './chat.vue'
 import experiment from './experiment.vue'
 import inspector from './inspector.vue'
+import { api } from './api.js'
 import { knowledge_ids, method_name } from './formats.js'
+import { suggest_questions } from './question-suggestions.js'
 import { useWorkbench } from './use-workbench.js'
 
 const {
@@ -17,7 +19,6 @@ const view = ref('chat')
 const chatview = ref(null)
 const panel = ref('')
 const compare_id = ref(null)
-const wide = window.matchMedia('(min-width: 1030px)')
 const navOpen = ref(false)
 const archiveView = ref(false)
 const query = ref('')
@@ -34,6 +35,82 @@ const method = ref('rolling')
 const chosenLibraries = ref([])
 const actionBusy = ref(false)
 const actionError = ref('')
+const compress_dialog = ref(null)
+const compress_method = ref('rolling')
+const compression_job = ref(null)
+const featured_report = ref(null)
+const compress_methods = ['rolling', 'recent', 'mem0', 'llmlingua', 'full']
+
+const sidebar_key = 'rag-workbench-sidebar-width'
+const sidebar_min = 200
+const window_width = ref(window.innerWidth)
+const saved_width = ref(null)
+const resizing = ref(false)
+let drag
+
+try {
+  const width = Number(localStorage.getItem(sidebar_key))
+  if (Number.isInteger(width) && width >= sidebar_min && width <= 420) saved_width.value = width
+} catch {
+  // 本地存储不可用时，宽度仍可在当前页面调整。
+}
+
+const sidebar_max = computed(() => Math.min(420, Math.floor(window_width.value * 0.4)))
+const sidebar_width = computed(() => {
+  const initial = Math.max(216, Math.min(246, Math.round(window_width.value * 0.17)))
+  return limit_width(saved_width.value ?? initial)
+})
+
+function limit_width(width) {
+  return Math.max(sidebar_min, Math.min(sidebar_max.value, width))
+}
+
+function sync_width() {
+  window_width.value = window.innerWidth
+}
+
+onMounted(() => window.addEventListener('resize', sync_width))
+onUnmounted(() => window.removeEventListener('resize', sync_width))
+
+function store_width() {
+  try {
+    localStorage.setItem(sidebar_key, String(sidebar_width.value))
+  } catch {
+    // 当前页面保留已调整的宽度。
+  }
+}
+
+function start_resize(event) {
+  if (!event.isPrimary || event.button !== 0) return
+  event.currentTarget.setPointerCapture(event.pointerId)
+  drag = { id: event.pointerId, x: event.clientX, width: sidebar_width.value }
+  resizing.value = true
+}
+
+function move_resize(event) {
+  if (drag?.id !== event.pointerId) return
+  saved_width.value = limit_width(Math.round(drag.width + event.clientX - drag.x))
+}
+
+function finish_resize(event) {
+  if (drag?.id !== event.pointerId) return
+  drag = null
+  resizing.value = false
+  if (saved_width.value != null) store_width()
+}
+
+function resize_with_key(event) {
+  const widths = {
+    ArrowLeft: sidebar_width.value - 16,
+    ArrowRight: sidebar_width.value + 16,
+    Home: sidebar_min,
+    End: sidebar_max.value,
+  }
+  if (!Object.hasOwn(widths, event.key)) return
+  event.preventDefault()
+  saved_width.value = limit_width(widths[event.key])
+  store_width()
+}
 
 const search = computed(() => query.value.trim().toLocaleLowerCase())
 const visibleSessions = computed(() => sessions.value.filter(item =>
@@ -42,6 +119,51 @@ const visibleSessions = computed(() => sessions.value.filter(item =>
 ))
 const visibleLibraries = computed(() => libraries.value.filter(item => !search.value || item.name.toLocaleLowerCase().includes(search.value)))
 const currentLibraries = computed(() => knowledge_ids(conversation.value ?? selectedSession.value))
+const suggested = ref([])
+const followup_cache = new Map()
+const followup_anchor = ref(null)
+const last_answer_id = computed(() => conversation.value?.messages?.findLast(item => item.role === 'assistant')?.id ?? null)
+const suggestion_sources = computed(() => {
+  if (!conversation.value || conversation.value.archived || view.value !== 'chat') return ''
+  return currentLibraries.value.filter(id => librariesById.value.get(id)?.archived === false).join(',')
+})
+
+watch([suggestion_sources, sessionId, last_answer_id, followup_anchor], async ([key, id, answer, anchor], _, on_cleanup) => {
+  suggested.value = []
+  if (!key) return
+  const controller = new AbortController()
+  on_cleanup(() => controller.abort())
+  if (answer != null) {
+    const cached = followup_cache.get(id)
+    if (cached?.answer === answer && cached.key === key) {
+      suggested.value = cached.items
+      return
+    }
+    if (answer !== anchor) return
+    try {
+      const items = await api.listFollowups(id, answer, controller.signal)
+      if (controller.signal.aborted) return
+      if (items.length) followup_cache.set(id, { answer, key, items })
+      suggested.value = items
+    } catch {
+      // 当前轮的推荐不可用时，留空以免混入其他会话或开场问题。
+    }
+    return
+  }
+  const results = await Promise.allSettled(key.split(',').map(async value => {
+    const id = Number(value)
+    const library = librariesById.value.get(id)
+    return { library, docs: await api.listDocuments(id, controller.signal) }
+  }))
+  if (controller.signal.aborted) return
+  suggested.value = suggest_questions(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []))
+}, { immediate: true })
+
+async function ask_with_followups(question) {
+  const id = sessionId.value
+  const answer = await ask(question)
+  if (answer != null && id === sessionId.value) followup_anchor.value = answer
+}
 const activeLibraries = computed(() => libraries.value.filter(item => !item.archived))
 const libraryIssue = computed(() => knowledgeState.value === 'unavailable' && !loading.libraries ? errors.libraries || '无法读取此会话的知识库。' : '')
 const chatIssue = computed(() => (!conversation.value && errors.sessions) || chatError.value || libraryIssue.value)
@@ -52,6 +174,7 @@ const chatRetryLabel = computed(() => {
 })
 const readOnly = computed(() => Boolean(conversation.value?.archived) || knowledgeState.value !== 'active')
 const controlsBusy = computed(() => Boolean(stream.value) || operationBusy.value)
+const chat_busy = computed(() => Boolean(stream.value) || Boolean(currentOperation.value?.busy))
 const activeTrace = computed(() => {
   const messages = conversation.value?.messages ?? []
   const trace = selectedTrace.value
@@ -92,7 +215,6 @@ function showView(next) {
   navOpen.value = false
   view.value = next
   selectedTrace.value = null
-  if (next === 'chat' && sessionId.value != null && wide.matches) panel.value = 'memory'
 }
 
 function showPanel(next) {
@@ -101,9 +223,9 @@ function showPanel(next) {
   if (next === 'reports') void loadReports()
 }
 
-function toggleMemory() {
-  if (panel.value === 'memory') closePanel()
-  else showPanel('memory')
+function togglePanel(next) {
+  if (panel.value === next) closePanel()
+  else showPanel(next)
 }
 
 function compare(id) {
@@ -111,26 +233,17 @@ function compare(id) {
   compare_id.value = id
 }
 
-function sync_layout(event) {
-  if (view.value !== 'chat' || sessionId.value == null) return
-  if (event.matches && !panel.value) showPanel('memory')
-  else if (!event.matches && panel.value === 'memory') closePanel()
-}
-
-onMounted(() => wide.addEventListener('change', sync_layout))
-onUnmounted(() => wide.removeEventListener('change', sync_layout))
-
 function closeOverlay() {
   navOpen.value = false
   closePanel()
 }
 
-watch(sessionId, id => {
+watch(sessionId, () => {
+  featured_report.value = null
   selectedTrace.value = null
   selectedCitation.value = null
   citationMessageId.value = null
   if (panel.value) closePanel()
-  if (id != null && view.value === 'chat' && wide.matches) panel.value = 'memory'
 })
 
 watch([() => selectedSession.value?.id, () => selectedSession.value?.archived], ([id, archived]) => {
@@ -151,12 +264,41 @@ function openReportTrace(id) {
   openTrace({ message: messages[index], question: question?.content }, 'reports')
 }
 
-async function compressNow() {
-  const id = sessionId.value
-  const report = await changeMemory('compress')
-  if (!report || id !== sessionId.value) return
-  if (panel.value === 'memory') showPanel('reports')
-  else if (panel.value === 'reports') void loadReports()
+function open_compress() {
+  if (!conversation.value || readOnly.value || controlsBusy.value || loading.conversation) return
+  compress_method.value = conversation.value.compression_method === 'full' ? 'rolling' : conversation.value.compression_method
+  compress_dialog.value.showModal()
+}
+
+async function run_compress(method) {
+  if (!conversation.value || readOnly.value || controlsBusy.value || loading.conversation) return
+  const job = {
+    id: sessionId.value,
+    title: conversation.value.title || '新会话',
+    method: method ?? conversation.value.compression_method,
+  }
+  compress_dialog.value?.close()
+  closePanel()
+  compression_job.value = { ...job, status: 'running' }
+  const result = await changeMemory('compress', method)
+  compression_job.value = result?.report
+    ? { ...job, status: 'finished', report: result.report }
+    : { ...job, status: 'error', error: result?.error || '暂时无法生成压缩报告，请稍后重试。' }
+}
+
+async function view_compression_report() {
+  const job = compression_job.value
+  if (!job?.report) return
+  showView('chat')
+  navOpen.value = false
+  if (sessionId.value !== job.id || !conversation.value) await selectSession(job.id)
+  if (sessionId.value !== job.id || !conversation.value) return
+  featured_report.value = job.report.id
+  reports.items = [job.report, ...reports.items.filter(item => item.id !== job.report.id)]
+  showPanel('reports')
+  if (compression_job.value === job) compression_job.value = null
+  await nextTick()
+  document.getElementById('current-compression-report')?.focus()
 }
 
 function openRetrieval(trace) {
@@ -181,7 +323,7 @@ function openSession(id) {
 async function jump(id) {
   const session = sessionId.value
   if (!conversation.value?.messages?.some(message => message.id === id)) return
-  if (!wide.matches) closePanel()
+  closePanel()
   await nextTick()
   if (session === sessionId.value) chatview.value?.jump(id)
 }
@@ -238,24 +380,27 @@ async function runAction(operation = 'save') {
 </script>
 
 <template>
-  <div class="shell" :class="{ 'has-panel': panel, 'nav-open': navOpen }" @keydown.esc="!dialog?.open && closeOverlay()">
+  <div class="shell" :class="{ 'chat-layout': view === 'chat', 'nav-open': navOpen, resizing }" :style="{ '--chat-nav-width': sidebar_width + 'px' }" @keydown.esc="!dialog?.open && !compress_dialog?.open && closeOverlay()">
     <header class="masthead">
       <div class="brand">
         <button class="button icon navigation-toggle" type="button" aria-label="会话列表" :aria-expanded="navOpen" @click="navOpen = !navOpen; if (navOpen) closePanel()">☰</button>
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-mark" aria-hidden="true"><i></i></span>
         <span>上下文工作台</span>
       </div>
       <span class="mast-status"><i :class="{ offline: errors.sessions, waiting: loading.sessions && !sessions.length }"></i>{{ errors.sessions ? '会话连接异常' : loading.sessions && !sessions.length ? '连接中' : '本地工作台' }}</span>
     </header>
 
-    <aside class="navigation" aria-label="会话和知识库">
+    <aside id="workbench-navigation" class="navigation" aria-label="会话和知识库">
       <div class="navigation-head">
-        <button class="button primary new-session" type="button" :disabled="loading.sessions || loading.sessionCreate" @click="openAction('sessionCreate')"><span aria-hidden="true">＋</span>新建会话</button>
+        <button class="button primary new-session" type="button" :disabled="loading.sessions || loading.sessionCreate" @click="openAction('sessionCreate')"><i class="navigation-icon" aria-hidden="true"></i>新建会话</button>
         <div class="navigation-search" role="search" aria-label="搜索侧栏">
-          <i aria-hidden="true"></i>
+          <i class="navigation-icon" aria-hidden="true"></i>
           <input v-model="query" type="search" aria-label="搜索会话或知识库" placeholder="搜索会话或知识库" autocomplete="off" @keydown.esc="query && $event.stopPropagation(); query = ''">
           <button v-if="query" type="button" aria-label="清空搜索" @click="query = ''">×</button>
         </div>
+        <button v-if="view === 'chat'" class="button experiment-entry" type="button" @click="showView('experiment')">
+          <i class="navigation-icon" aria-hidden="true"></i>压缩实验
+        </button>
       </div>
 
       <section class="session-tools" aria-labelledby="session-label">
@@ -273,12 +418,9 @@ async function runAction(operation = 'save') {
         <p v-else-if="!visibleSessions.length" class="side-status">{{ search ? '未找到相关会话' : archiveView ? '暂无归档会话' : '暂无会话' }}</p>
         <ul v-else class="session-list">
           <li v-for="item in visibleSessions" :key="item.id" :class="{ selected: item.id === sessionId }">
-            <button class="session-select" type="button" :aria-current="item.id === sessionId ? 'true' : undefined" :aria-label="item.title || '新会话'" :aria-describedby="'session-context-' + item.id" :title="item.title" @click="openSession(item.id)">
+            <button class="session-select" type="button" :aria-current="item.id === sessionId ? 'true' : undefined" :title="item.title || '新会话'" @click="openSession(item.id)">
               <i aria-hidden="true"></i>
-              <span class="session-label">
-                <span class="session-title">{{ item.title || '新会话' }}</span>
-                <span :id="'session-context-' + item.id" class="session-context" :class="{ 'knowledge-context': knowledge_ids(item).length }" :title="sessionContext(item)">{{ sessionContext(item) }}</span>
-              </span>
+              <span class="session-title">{{ item.title || '新会话' }}</span>
             </button>
             <button class="button icon quiet session-more" type="button" :aria-label="'管理会话：' + (item.title || '新会话')" title="管理会话" @click="openAction('sessionEdit', item)">···</button>
           </li>
@@ -312,7 +454,25 @@ async function runAction(operation = 'save') {
       </section>
     </aside>
 
-    <nav class="toolbar" aria-label="工作台" :class="{ 'chat-toolbar': view === 'chat' }">
+    <div
+      v-if="view === 'chat'"
+      class="sidebar-resizer"
+      role="separator"
+      tabindex="0"
+      aria-label="调整会话侧栏宽度"
+      aria-controls="workbench-navigation"
+      aria-orientation="vertical"
+      :aria-valuemin="sidebar_min"
+      :aria-valuemax="sidebar_max"
+      :aria-valuenow="sidebar_width"
+      @pointerdown="start_resize"
+      @pointermove="move_resize"
+      @pointerup="finish_resize"
+      @lostpointercapture="finish_resize"
+      @keydown="resize_with_key"
+    ></div>
+
+    <nav v-if="view === 'experiment'" class="toolbar" aria-label="工作台">
       <button type="button" :aria-pressed="view === 'chat'" @click="showView('chat')">会话</button>
       <button type="button" :aria-pressed="view === 'experiment'" @click="showView('experiment')">压缩实验</button>
     </nav>
@@ -324,17 +484,19 @@ async function runAction(operation = 'save') {
         :conversation="conversation"
         :knowledge-label="conversation ? sessionContext(conversation) : ''"
         :knowledge-state="knowledgeState"
+        :suggested="suggested"
         :params="params"
         :stream="stream"
         :loading="(loading.sessions && !conversation) || loading.conversation"
         :error="chatIssue"
         :retry-label="chatRetryLabel"
-        :busy="controlsBusy"
-        :memory-open="panel === 'memory'"
-        @ask="ask"
-        @memory="toggleMemory"
-        @params="panel = 'settings'"
-        @reports="showPanel('reports')"
+        :busy="chat_busy"
+        :compression-busy="operationBusy"
+        :panel="panel"
+        :compressing="currentOperation?.busy && currentOperation.kind === 'compress'"
+        @ask="ask_with_followups"
+        @compress="open_compress"
+        @panel="togglePanel"
         @trace="openTrace"
         @retrieval="openRetrieval"
         @citation="openCitation"
@@ -347,7 +509,7 @@ async function runAction(operation = 'save') {
 
     <inspector
       v-if="panel"
-      :key="panel"
+      :key="panel === 'reports' ? (featured_report ?? panel) : panel"
       :panel="panel"
       :compare-id="compare_id"
       :params="params"
@@ -358,6 +520,7 @@ async function runAction(operation = 'save') {
       :citation-back="citationBack"
       :trace-back="traceBack"
       :reports="reports"
+      :featured-report="featured_report"
       :operation="currentOperation"
       :controls-busy="controlsBusy"
       :readonly="readOnly"
@@ -366,7 +529,7 @@ async function runAction(operation = 'save') {
       @panel="showPanel"
       @apply-params="saveParams"
       @change-method="changeMemory('method', $event)"
-      @compress="compressNow"
+      @compress="run_compress()"
       @load-reports="loadReports()"
       @report-trace="openReportTrace"
       @citation="openCitation"
@@ -375,6 +538,24 @@ async function runAction(operation = 'save') {
     />
 
     <button v-if="panel || navOpen" class="overlay" type="button" aria-label="关闭侧栏" @click="closeOverlay"></button>
+
+    <dialog ref="compress_dialog" class="action-dialog" aria-labelledby="compress-title">
+      <form @submit.prevent="run_compress(compress_method)">
+        <h2 id="compress-title">压缩当前会话</h2>
+        <label class="form-field">
+          压缩方式
+          <select v-model="compress_method" :disabled="controlsBusy" autofocus>
+            <option v-for="item in compress_methods" :key="item" :value="item">{{ method_name(item) }}</option>
+          </select>
+        </label>
+        <p v-if="compress_method === 'full'" class="panel-muted">完整历史保留全部原话，本次仅生成用量报告。</p>
+        <p v-else-if="compress_method !== conversation?.compression_method" class="panel-muted">将从原话重新生成记忆，成功后应用所选方式。原话和历史报告会保留。</p>
+        <div class="dialog-actions">
+          <button class="button" type="button" :disabled="controlsBusy" @click="compress_dialog.close()">取消</button>
+          <button class="button primary" type="submit" :disabled="controlsBusy || readOnly">{{ compress_method === 'full' ? '生成报告' : '开始压缩' }}</button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog ref="dialog" class="action-dialog" aria-labelledby="action-title" @cancel="actionBusy && $event.preventDefault()">
       <form v-if="action" @submit.prevent="runAction()">
@@ -429,6 +610,18 @@ async function runAction(operation = 'save') {
       </form>
     </dialog>
     <div class="toast" role="status" v-if="notice">{{ notice }}</div>
+    <section v-if="compression_job" class="compression-job" aria-label="后台压缩">
+      <div class="compression-job-status" role="status">
+        <strong>{{ compression_job.status === 'running' ? '正在压缩会话' : compression_job.status === 'error' ? '压缩未完成' : '压缩报告已生成' }}</strong>
+        <p class="compression-job-session" :title="compression_job.title">{{ compression_job.title }} · {{ method_name(compression_job.method) }}</p>
+        <p v-if="compression_job.error" class="error-text">{{ compression_job.error }}</p>
+      </div>
+      <progress v-if="compression_job.status === 'running'" aria-label="会话压缩进行中"></progress>
+      <div v-else class="compression-job-actions">
+        <button v-if="compression_job.report" type="button" class="button compact" @click="view_compression_report">查看报告</button>
+        <button type="button" class="button quiet compact" @click="compression_job = null">关闭通知</button>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -440,35 +633,72 @@ async function runAction(operation = 'save') {
   background: var(--nav-surface);
   overflow: hidden;
 }
+.compression-job {
+  position: fixed;
+  z-index: 5;
+  inset: auto 16px 16px auto;
+  width: min(300px, calc(100vw - 32px));
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 6px 25px #14282026;
+}
+.compression-job-status { display: grid; gap: 4px; min-width: 0; }
+.compression-job-status p { margin: 0; font-size: 12px; }
+.compression-job-session { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.compression-job progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.compression-job-actions { display: flex; justify-content: flex-end; gap: 6px; }
+@media (max-width: 700px) {
+  .compression-job { bottom: 112px; }
+}
 .navigation-head { display: grid; gap: 12px; flex-shrink: 0; }
-.navigation .new-session {
+.navigation-head > :is(.new-session, .navigation-search, .experiment-entry) {
   justify-content: flex-start;
-  gap: 12px;
+  gap: 9px;
+  padding-inline-start: 12px;
+}
+.navigation-icon { position: relative; flex: 0 0 14px; height: 14px; }
+.experiment-entry, .navigation-search {
+  min-height: 40px;
+  border: 1px solid #dfe6e2;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.experiment-entry { font-size: 12px; }
+.experiment-entry > .navigation-icon {
+  background:
+    linear-gradient(currentColor, currentColor) left 2px / 14px 1px no-repeat,
+    linear-gradient(currentColor, currentColor) left center / 10px 1px no-repeat,
+    linear-gradient(currentColor, currentColor) left 11px / 7px 1px no-repeat;
+}
+.navigation .new-session {
   min-height: 44px;
-  padding: 9px 14px;
+  padding-block: 9px;
   border-radius: 9px;
   font-size: 13px;
   font-weight: 600;
   box-shadow: 0 2px 3px #133d2910;
   transition: background-color 140ms ease, box-shadow 140ms ease;
 }
-.new-session > span { font-size: 22px; font-weight: 400; line-height: 1; }
+.new-session > .navigation-icon {
+  background:
+    linear-gradient(currentColor, currentColor) center / 14px 2px no-repeat,
+    linear-gradient(currentColor, currentColor) center / 2px 14px no-repeat;
+}
 .navigation-search {
   display: flex;
   align-items: center;
-  gap: 9px;
-  min-height: 40px;
-  padding-left: 12px;
-  border: 1px solid #dfe6e2;
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--muted);
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 .navigation-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px #13665312; }
-.navigation-search > i { position: relative; flex: 0 0 12px; height: 12px; margin-right: 2px; border: 1.5px solid currentColor; border-radius: 50%; opacity: .65; }
-.navigation-search > i::after { content: ''; position: absolute; width: 5px; height: 1.5px; right: -4px; bottom: -2px; background: currentColor; transform: rotate(45deg); }
-.navigation-search input { width: 0; flex: 1; min-width: 0; padding: 9px 0; border: 0; outline: 0; background: transparent; font-size: 12px; }
+.navigation-search > .navigation-icon { opacity: .65; }
+.navigation-search > .navigation-icon::before { content: ''; position: absolute; inset: 0 auto auto 0; width: 11px; height: 11px; border: 1.5px solid currentColor; border-radius: 50%; }
+.navigation-search > .navigation-icon::after { content: ''; position: absolute; left: 8px; top: 8px; width: 6px; height: 1.5px; background: currentColor; transform: rotate(45deg); transform-origin: left center; }
+.navigation-search input { appearance: none; width: 0; flex: 1; min-width: 0; padding: 9px 0; border: 0; outline: 0; background: transparent; font-size: 12px; }
 .navigation-search input::placeholder { color: #7b8a82; }
 .navigation-search input::-webkit-search-cancel-button { display: none; }
 .navigation-search button { flex: 0 0 40px; align-self: stretch; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 19px; }
@@ -486,16 +716,13 @@ async function runAction(operation = 'save') {
 .session-list li:hover, .session-list li:focus-within { --row-surface: #edf1ee; }
 .session-list li.selected { --row-surface: #e3efe8; border-color: #d5e5dc; box-shadow: none; }
 .session-list li.selected::before { content: ''; position: absolute; inset: 12px auto 12px -1px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
-.session-select { display: flex; align-items: flex-start; gap: 10px; min-width: 0; min-height: 64px; padding: 12px 2px 12px 12px; border: 0; border-radius: 8px; background: transparent; text-align: left; color: #64796c; font-size: 13px; }
-.session-select > i { position: relative; flex: 0 0 15px; width: 15px; height: 12px; margin-top: 4px; border: 1.4px solid currentColor; border-radius: 4px; }
+.session-select { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; padding: 8px 2px 8px 12px; border: 0; border-radius: 8px; background: transparent; text-align: left; color: #64796c; font-size: 13px; }
+.session-select > i { position: relative; flex: 0 0 15px; width: 15px; height: 12px; border: 1.4px solid currentColor; border-radius: 4px; }
 .session-select > i::after { content: ''; position: absolute; left: 3px; bottom: -4px; width: 5px; height: 5px; border-left: 1.4px solid currentColor; border-bottom: 1.4px solid currentColor; background: var(--row-surface); transform: skewY(-32deg); }
-.session-label { display: grid; gap: 5px; min-width: 0; width: 100%; }
-.session-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; color: #344a3d; font-weight: 500; line-height: 1.45; }
+.session-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; overflow-wrap: anywhere; white-space: normal; color: #344a3d; font-weight: 500; line-height: 1.45; }
 .selected .session-title { color: #173d2d; font-weight: 650; }
 .selected .session-select { color: var(--accent); }
-.session-context { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7a8b80; font-size: 11px; line-height: 1.4; font-weight: 400; }
-.selected .session-context { color: #617d6c; }
-.navigation .session-more { align-self: start; min-width: 40px; min-height: 40px; margin-top: 4px; padding: 0; border: 0; border-radius: 7px; font-size: 20px; letter-spacing: 1px; color: #6d8175; opacity: 0; transition: opacity 140ms ease, background-color 140ms ease; }
+.navigation .session-more { align-self: center; min-width: 40px; min-height: 40px; padding: 0; border: 0; border-radius: 7px; font-size: 20px; letter-spacing: 1px; color: #6d8175; opacity: 0; transition: opacity 140ms ease, background-color 140ms ease; }
 .session-list li:hover .session-more, .session-list li:focus-within .session-more, .selected .session-more { opacity: 1; }
 .navigation .session-more:hover { background: #d5e3da; color: #173d2d; }
 .knowledge-tools { display: flex; flex-direction: column; flex: 0 0 auto; min-height: 96px; max-height: 36%; padding-top: 13px; border-top: 1px solid #e1e7e3; }

@@ -1,5 +1,6 @@
 """知识库的查询、写入与索引状态更新。"""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import and_, func, or_, select, update
@@ -76,6 +77,16 @@ class KnowledgeRepository:
         )
         return rows.all()
 
+    async def remove_base_documents(self, kb_id: int) -> None:
+        active = (Document.kb_id == kb_id, Document.is_deleted.is_(False))
+        await self.db.execute(
+            update(DocumentVersion)
+            .where(DocumentVersion.document_id.in_(select(Document.id).where(*active)),
+                   DocumentVersion.status == "processing")
+            .values(status="failed", error_message="知识库已删除")
+        )
+        await self.db.execute(update(Document).where(*active).values(is_deleted=True))
+
     async def document_row(self, document_id: int):
         result = await self.db.execute(self._document_rows().where(Document.id == document_id))
         return result.one_or_none()
@@ -86,6 +97,22 @@ class KnowledgeRepository:
         )
         preview, chunks = result.one()
         return preview, chunks
+
+    async def retrieval_chunks(self, version_ids: Sequence[int]) -> list[dict]:
+        rows = await self.db.execute(
+            select(DocumentVersion.id, DocumentVersion.filename, DocumentVersion.document_id,
+                   DocumentVersion.number, Document.kb_id, DocumentVersion.chunks)
+            .join(Document, Document.id == DocumentVersion.document_id)
+            .where(DocumentVersion.id.in_(version_ids), DocumentVersion.is_deleted.is_(False),
+                   DocumentVersion.status == "ready", Document.is_deleted.is_(False))
+            .order_by(DocumentVersion.id)
+        )
+        return [
+            {**chunk, "kb_id": kb_id, "version_id": version_id, "document_id": doc_id, "filename": filename,
+             "version_number": number, "chunk_index": index, "chunk_id": f"{version_id}:{index}"}
+            for version_id, filename, doc_id, number, kb_id, chunks in rows
+            for index, chunk in enumerate(chunks or [])
+        ]
 
     async def duplicate_filename(self, kb_id: int, file_hash: str) -> str | None:
         return await self.db.scalar(

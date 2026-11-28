@@ -98,7 +98,8 @@ def test_replay_only_scores_quality_and_skips_fixture_answers_in_usage():
     assert report["acceptance"]["rolling_quality"]
     assert "long_input_saving" not in report["acceptance"]
     assert report["strategies"]["full"]["usage"]["input_tokens"]["total"] == 600
-    assert "仅检查点调用回答模型" in markdown(report)
+    assert report["strategies"]["full"]["retrieval_quality"] is None
+    assert "固定回放仅在检查点调用回答模型" in markdown(report)
 
 
 def test_missing_llm_usage_keeps_only_affected_token_saving_pending():

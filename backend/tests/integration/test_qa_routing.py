@@ -38,6 +38,14 @@ def workbench(monkeypatch):
     }
 
     async def complete(messages, *, purpose):
+        if purpose == "followup":
+            state["followup_context"] = json.loads(messages[-1]["content"])
+            return model.ModelResult(json.dumps(state["followups"], ensure_ascii=False))
+        if purpose == "rerank":
+            rank = state.get("rerank")
+            return model.ModelResult(json.dumps(rank(json.loads(messages[-1]["content"]))) if rank else "{}")
+        if purpose == "citation":
+            return model.ModelResult("{}")
         assert purpose == "route"
         state["classification"].append(messages)
         decision = state["decision"]
@@ -126,6 +134,31 @@ def _saved_answer(client, conversation_id):
     response = client.get(f"{root}/conversations/{conversation_id}")
     assert response.status_code == 200, response.text
     return response.json()["data"]["messages"][-1]
+
+
+def test_followups_use_latest_turn_and_selected_documents(workbench):
+    client, kb_id, conversation_id, state = workbench
+    _index_document(client, kb_id, name="电池保修.md")
+    other = _create_library(client, "其他资料")
+    _index_document(client, other, name="无关手册.md")
+    question = "A 型电池保修多久？"
+    first = _ask(client, conversation_id, question)[-1][1]["message"]
+    second = _ask(client, conversation_id, "外壳破损的情况呢？")[-1][1]["message"]
+    state["followups"] = [question, "申请保修需要准备什么？", "申请保修需要准备什么?", "保修申请在哪里提交？"]
+
+    url = f"{root}/conversations/{conversation_id}/followups"
+    assert client.get(f"{url}/{first['id']}").json()["data"] == []
+    assert "followup_context" not in state
+    response = client.get(f"{url}/{second['id']}")
+    assert response.status_code == 200
+    assert response.json()["data"] == ["申请保修需要准备什么？", "保修申请在哪里提交？"]
+    assert state["followup_context"]["messages"][-2:] == [
+        {"role": "user", "content": "外壳破损的情况呢？"},
+        {"role": "assistant", "content": second["content"]},
+    ]
+    assert state["followup_context"]["knowledge_bases"] == [
+        {"name": "问答路由测试", "documents": ["电池保修.md"]},
+    ]
 
 
 @pytest.mark.parametrize("with_documents", [False, True])
@@ -336,3 +369,61 @@ def test_scoped_qdrant_deduplicates_text_and_fills_the_global_limit(monkeypatch)
     assert [(item["kb_id"], item["version_id"], item["text"]) for item in chunks] == [
         (1, 11, "共同保修条款"), (2, 22, "第二库不同条款"),
     ]
+
+
+def test_reranks_before_sending_three_sources_to_answer(workbench):
+    client, kb_id, conversation_id, state = workbench
+    correct = "基藏期刊在三楼窗口索取，需要出示实体读者证。"
+    misleading = [
+        "近代文献可在一楼窗口索取，需换牌。",
+        "闭架图书可在一楼窗口索取，需先提交索书单。",
+        "家谱可在二楼窗口索取，预约时出示成人读者证。",
+    ]
+    misleading.extend(f"阅览区第 {index} 窗口办理图书预约。" for index in range(21))
+    state["vectors"][correct] = [0.6, 0.8, 0.0]
+    doc = _index_document(client, kb_id, name="基藏报刊.txt", text=correct)
+    for index, text in enumerate(misleading):
+        _index_document(client, kb_id, name=f"阅览须知{index}.txt", text=text)
+
+    def rank(payload):
+        correct_id = next(item["id"] for item in payload["candidates"] if item["text"] == correct)
+        assert "期刊" in payload["question"]
+        return {"ids": [correct_id]}
+
+    state["rerank"] = rank
+    state["answer"] = "请到三楼窗口，带实体读者证。[1]"
+    events = _ask(client, conversation_id, "往年的期刊要去哪儿取，需要什么证件？")
+    retrieve = _step(events, "retrieve")
+    answer_input = json.loads(state["answers"][-1][-1]["content"])
+    assert retrieve["top_k"] == 3
+    assert retrieve["candidate_counts"]["bm25"] > 0
+    assert retrieve["candidate_counts"]["vector"] == 24
+    assert retrieve["candidate_counts"]["merged"] > 24
+    assert retrieve["rerank"]["status"] == "done"
+    assert len(answer_input["evidence"]) == 3
+    assert retrieve["chunks"][0]["document_id"] == doc["id"]
+    assert _saved_answer(client, conversation_id)["citations"][0]["text"] == correct
+
+
+def test_public_rule_does_not_confirm_live_account_status(workbench):
+    client, kb_id, conversation_id, state = workbench
+    _index_document(client, kb_id, text="完成开通操作后次日可以使用。")
+    state["decision"] = '{"route":"knowledge","live_status":"account"}'
+    question = "我昨天办过了。你能查到我的账户现在已经开通了吗？"
+    events = _ask(client, conversation_id, question)
+    assert _step(events, "retrieve")["status"] == "skipped"
+    assert _step(events, "retrieve")["top_k"] == 3
+    assert "无法查询你当前的账户状态" in _saved_answer(client, conversation_id)["content"]
+    assert _saved_answer(client, conversation_id)["citations"] == []
+    assert state["answers"] == []
+
+
+def test_conditional_release_rule_still_retrieves_after_false_live_tag(workbench):
+    client, kb_id, conversation_id, state = workbench
+    text = "预约时段开始后超过十五分钟未签到，座位会释放。"
+    _index_document(client, kb_id, text=text)
+    state["decision"] = '{"route":"knowledge","live_status":"availability"}'
+    state["answer"] = "超过十五分钟未签到，座位会释放。[1]"
+    events = _ask(client, conversation_id, "预约两点的座位，我两点二十到还能坐原位吗？")
+    assert _step(events, "retrieve")["status"] == "done"
+    assert _saved_answer(client, conversation_id)["citations"][0]["text"] == text

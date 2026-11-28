@@ -7,7 +7,6 @@ from typing import Literal
 
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history
 from app.core.database.mixins import beijing
@@ -179,14 +178,9 @@ async def list_ordinary_conversations(db: AsyncSession, archived: bool | None = 
 
 
 async def list_visible_conversations(db: AsyncSession, archived: bool | None = None) -> list[dict]:
-    # 与归属在同一查询中读取，首次创建普通会话时也能按标记正确识别。
-    other = aliased(KnowledgeBase)
-    visible_member = (select(1).select_from(other)
-                      .where(other.is_deleted.is_(False), _selects_library(other.id))
-                      .correlate(Conversation).exists())
+    # 保留已删除知识库的会话归属与历史引用。
     query = (_conversation_list_query(db, archived)
              .join(KnowledgeBase, Conversation.knowledge_base_id == KnowledgeBase.id)
-             .where(or_(KnowledgeBase.is_deleted.is_(False), visible_member))
              .add_columns(KnowledgeBase))
     rows = await db.execute(query)
     return [_conversation_view(row, ordinary=knowledge.is_ordinary_base(base)) for row, base in rows]
@@ -295,7 +289,34 @@ async def get_history_snapshot(db: AsyncSession, conversation_id: int) -> tuple[
         return await _read_history(db, row.id)
 
 
-async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mode: str | None = None) -> AskContext:
+async def followup_context(db: AsyncSession, conversation_id: int, answer_id: int) -> dict | None:
+    async with db.begin():
+        row = await _get_conversation(db, conversation_id)
+        if row.archived:
+            return None
+        _, kb_ids = await open_conversation_scope(db, row)
+        if not kb_ids:
+            return None
+        recent = (await db.execute(
+            select(Message.id, Message.role, Message.content)
+            .where(Message.conversation_id == row.id, Message.is_deleted.is_(False))
+            .order_by(Message.id.desc())
+            .limit(8)
+        )).all()
+        if not recent or recent[0].id != answer_id or recent[0].role != "assistant":
+            return None
+        topics = await knowledge.followup_topics(db, kb_ids)
+        if not topics:
+            return None
+        return {
+            "messages": [{"role": msg.role, "content": msg.content[:1600]} for msg in reversed(recent)],
+            "knowledge_bases": topics,
+        }
+
+
+async def get_ask_context(
+    db: AsyncSession, conversation_id: int, *, history_mode: str | None = None, compression_method: str | None = None,
+) -> AskContext:
     # 只在读取时持有连接，模型调用期间不占用数据库事务。
     async with db.begin():
         row = await _get_conversation(db, conversation_id)
@@ -303,8 +324,12 @@ async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mod
             raise BusinessError(409, "会话已归档，请恢复后继续提问")
         scope, ids = await open_conversation_scope(db, row)
         state = _memory_state(await _get_memory(db, row.id))
-        method = history_mode or row.compression_method
-        messages = await _read_history(db, row.id, None if method in {"full", "recent"} else state.covered_message_id)
+        method = compression_method or history_mode or row.compression_method
+        switched = compression_method is not None and compression_method != row.compression_method
+        messages = await _read_history(db, row.id, None if switched or method in {"full", "recent"} else state.covered_message_id)
+        if switched:
+            # 切换方式时基于完整原话重建，并保留已有压缩次数。
+            state = MemoryState(compressions=state.compressions, history_tokens=count_history(messages, ""))
         return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method, scope, ids)
 
 

@@ -37,7 +37,7 @@ class ConversationUpdate(BaseModel):
 
 
 class AskParams(BaseModel):
-    top_k: int = Field(default=5, ge=1, le=20)
+    top_k: int = Field(default=3, ge=1, le=20)
     rewrite: bool = True
     trigger_tokens: int = Field(default=4000, ge=200, le=50000)
     target_tokens: int = Field(default=2000, ge=100, le=49999)

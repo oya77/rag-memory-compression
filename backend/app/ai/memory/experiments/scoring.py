@@ -7,6 +7,7 @@ from collections.abc import Iterable
 citation_mark = re.compile(r"\[([1-9][0-9]?)\]")
 _field = re.compile(r"^[\s*>#·\-•|]*(?:\d+[.)、]\s*)?([^:：\n]{1,30})[:：]\s*(.+)$")
 _prefix = re.compile(r"^[\s*>#·\-•|]*(?:\d+[.)、]\s*)?")
+_label_decoration = re.compile(r"^[^\w]+")
 _unit_value = re.compile(r"(\d+(?:\.\d+)?|[零〇一二三四五六七八九十百千万两]+)(?:元|人|册|天|分钟|小时)")
 _current = re.compile(
     r"(?:以前|之前|原先|原来|原预算).+(?:，|,)\s*(?:现[在行]|目前|当前|最新|最终)(?:的)?"
@@ -47,9 +48,9 @@ def answer_fields(answer: str, expected: Iterable[str]) -> dict[str, list[str]]:
             continue
         if match := _field.match(line):
             key, value = match.groups()
-            labels.setdefault(normalize(key), []).append(value)
+            labels.setdefault(normalize(_label_decoration.sub("", key)), []).append(value)
             pending = None
-        elif (key := normalize(_prefix.sub("", line)).rstrip(":：")) in known:
+        elif (key := normalize(_label_decoration.sub("", _prefix.sub("", line))).rstrip(":：")) in known:
             pending = key
         elif pending is not None:
             labels.setdefault(pending, []).append(line)
@@ -57,17 +58,18 @@ def answer_fields(answer: str, expected: Iterable[str]) -> dict[str, list[str]]:
     return labels
 
 
-def values_for_field(labels: dict[str, list[str]], label: str) -> list[str]:
-    return [value for name in _labels(label) for value in labels.get(name, [])]
+def values_for_field(labels: dict[str, list[str]], label: str, alternatives: Iterable[str] = ()) -> list[str]:
+    keys = dict.fromkeys(name for item in (label, *alternatives) for name in _labels(item))
+    return [value for key in keys for value in labels.get(key, [])]
 
 
 def score_demo(answer: str, expected: list[dict]) -> dict:
-    labels = answer_fields(answer, (item["key"] for item in expected))
+    labels = answer_fields(answer, (name for item in expected for name in (item["key"], *item.get("key_aliases", ()))))
     results = []
     for item in expected:
         accepted = aliases(item["accept"])
         rejected = aliases(item.get("reject", []))
-        actual = [value_text(value) for value in values_for_field(labels, item["key"])]
+        actual = [value_text(value) for value in values_for_field(labels, item["key"], item.get("key_aliases", ()))]
         passed = bool(actual) and all(value in accepted and value not in rejected for value in actual)
         results.append({"field": item["key"], "expected": item["accept"], "passed": passed})
     return {"status": "pass" if results and all(item["passed"] for item in results) else "fail", "items": results}

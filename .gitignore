@@ -1,31 +1,69 @@
+# 虚拟环境、依赖和构建产物
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 pytest-cache-files-*/
 node_modules/
 dist/
+
+# 本地运行数据。保留目录骨架和固定评测语料
 data/
 !/backend/data/
 /backend/data/*
 !/backend/data/uploads/
 !/backend/data/knowledge/
-!/backend/data/datasets/
 /backend/data/uploads/*
 /backend/data/knowledge/*
-/backend/data/datasets/*
 !/backend/data/uploads/.gitkeep
 !/backend/data/knowledge/.gitkeep
-!/backend/data/datasets/golden.json
+
+!/backend/data/datasets/
+/backend/data/datasets/*
+!/backend/data/datasets/上海图书馆读者服务/
+/backend/data/datasets/上海图书馆读者服务/*
+!/backend/data/datasets/上海图书馆读者服务/golden.json
+!/backend/data/datasets/上海图书馆读者服务/资料/
+/backend/data/datasets/上海图书馆读者服务/资料/*
+!/backend/data/datasets/上海图书馆读者服务/资料/*.md
+
+# SQLite 文件及其运行副文件
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# 服务日志和轮转日志
 logs/
 !/backend/logs/
 /backend/logs/*
 !/backend/logs/.gitkeep
 *.log
-*.db
-*.db-shm
-*.db-wal
+*.log.*
+
+# 本地配置和凭据。允许留空的环境变量模板
 .env
 .env.*
 !.env.example
-/.codex/config.toml
+.envrc
+.envrc.local
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+credentials.json
+secrets.json
+/.ssh/
+/.aws/
+
+# 本地工具配置和界面草稿
+/.codex/
 /.local/
+/backend/html/

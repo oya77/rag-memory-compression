@@ -42,6 +42,14 @@ followup_pattern = re.compile(
 )
 writing_pattern = re.compile(r"帮我写|请写|写一(?:篇|封|段|首)|创作|润色|改写|翻译")
 cited_pattern = re.compile(r"\[[1-9]\d?\](?!\()")
+live_availability_pattern = re.compile(
+    r"(?=.*(?:现在|当前|此刻|目前|当下|实时|还有|剩余))(?=.*(?:空位|余位|名额|余票|库存|有货|空闲|余量))",
+    re.DOTALL,
+)
+live_status_replies = {
+    "account": "我无法查询你当前的账户状态。请登录对应服务查看实际状态，或向官方客服核实。",
+    "availability": "我无法查询当前空位或实时剩余数量。请以现场或官方查询结果为准。",
+}
 
 
 def _elapsed(started: float) -> float:
@@ -123,6 +131,10 @@ async def _route(
             warning = "对话分流结果无法识别。"
         if isinstance(decision, dict) and decision.get("route") in ("chat", "knowledge"):
             trace.update(route=decision["route"], reason="model_decision")
+            live_status = decision.get("live_status")
+            if (trace["route"] == "knowledge" and isinstance(live_status, str) and live_status in live_status_replies
+                    and (live_status != "availability" or live_availability_pattern.match(question))):
+                trace["live_status"] = live_status
             rewritten = decision.get("query")
             if trace["route"] == "knowledge" and rewrite and history and isinstance(rewritten, str):
                 query = rewritten.strip() or question
@@ -151,9 +163,15 @@ def _citation(chunk: dict, number: int) -> dict:
     }
 
 
-async def _retrieve(db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k: int) -> dict:
+async def _retrieve(
+    db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k: int,
+    *, question: str, history: list[dict[str, str]],
+) -> dict:
     started = perf_counter()
-    sources, chunks, embedded = await knowledge.retrieve_scoped_chunks(db, kb_ids, query, top_k)
+    recent = [message["content"][:600] for message in history if message["role"] == "user"][-2:]
+    sources, chunks, embedded, details = await knowledge.retrieve_scoped_chunks(
+        db, kb_ids, query, top_k, question=question, recent_questions=recent,
+    )
     version_ids = [version_id for source in sources for version_id in source.version_ids]
     return {
         "status": "done" if version_ids else "skipped",
@@ -167,9 +185,11 @@ async def _retrieve(db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k
         ],
         "model": model.embedding_model() if embedded else None,
         "embedding_input_tokens_estimate": model.token_count(query) if embedded else 0,
+        **details,
         "chunks": [
             {
                 **_citation(chunk, number), "score": chunk.get("score"),
+                "bm25_score": chunk.get("bm25_score"),
                 "chunk_id": chunk.get("chunk_id"), "chunk_index": chunk.get("chunk_index"),
                 "version_number": chunk.get("version_number"), "token_count": chunk.get("token_count"),
             }
@@ -283,6 +303,7 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
         yield _step("route", trace["route"]["status"], trace["route"])
 
         direct = trace["route"]["route"] == "chat"
+        live_reply = live_status_replies.get(trace["route"].get("live_status"))
         chunks = []
         if not direct:
             trace["rewrite"] = {
@@ -291,7 +312,13 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             }
             yield _step("rewrite", trace["rewrite"]["status"], trace["rewrite"])
             yield _step("retrieve", "running")
-            trace["retrieve"] = await _retrieve(db, kb_ids, query, params.top_k)
+            if live_reply:
+                trace["retrieve"] = {"status": "skipped", "reason": "live_status", "chunks": [],
+                                     "top_k": params.top_k, "query": query, "embedding_input_tokens_estimate": 0}
+            else:
+                trace["retrieve"] = await _retrieve(
+                    db, kb_ids, query, params.top_k, question=question, history=prepared.messages,
+                )
             chunks = trace["retrieve"]["chunks"]
             yield _step("retrieve", trace["retrieve"]["status"], trace["retrieve"])
 
@@ -320,12 +347,13 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             if not answer.strip():
                 raise BusinessError(502, "模型未返回有效回答，请重试")
         else:
-            answer = "我在所选知识库里没找到能回答这个问题的资料。"
+            answer = live_reply or "我在所选知识库里没找到能回答这个问题的资料。"
             first_delta_ms = _elapsed(started)
             yield _event("delta", {"text": answer})
 
         citation_review = None
         if chunks:
+            yield _step("citation_review", "running")
             reviewed_at = perf_counter()
             repaired = await repair_citations(answer, chunks, question=question, query=query)
             if repaired.attempted or repaired.text != answer:
@@ -349,12 +377,14 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
 
         summary_tokens = _usage(prepared.usage["input_tokens"], prepared.usage["output_tokens"])
         answer_tokens = _usage(input_tokens, output_tokens)
-        usage_parts = (summary_tokens, route_tokens, answer_tokens)
+        ranking = trace.get("retrieve", {}).get("rerank", {})
+        rerank_tokens = _usage(ranking.get("input_tokens", 0), ranking.get("output_tokens", 0))
+        usage_parts = (summary_tokens, route_tokens, rerank_tokens, answer_tokens)
         tokens = _usage(
             _sum_usage([usage["input_tokens"] for usage in usage_parts]),
             _sum_usage([usage["output_tokens"] for usage in usage_parts]),
         )
-        tokens.update(summary=summary_tokens, route=route_tokens, answer=answer_tokens)
+        tokens.update(summary=summary_tokens, route=route_tokens, rerank=rerank_tokens, answer=answer_tokens)
         save_started = perf_counter()
         yield _step("history_save", "running")
         try:

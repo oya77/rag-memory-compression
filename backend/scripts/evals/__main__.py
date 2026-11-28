@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from uuid import uuid4
 
-from .dataset import expand, load_golden
+from .dataset import load_golden, validate_corpus
 from .report import aggregate, markdown
 
 conversation_strategies = ("full", "recent", "rolling", "mem0")
@@ -38,8 +38,9 @@ def main() -> int:
     parser = _parser()
     args = parser.parse_args()
     golden, digest = load_golden()
+    corpus = validate_corpus(golden)
     if args.command == "validate":
-        print(json.dumps({**golden.stats(), "sha256": digest}, ensure_ascii=False))
+        print(json.dumps({**golden.stats(), "sha256": digest, "corpus": corpus}, ensure_ascii=False))
         return 0
 
     if args.repeats < 1 or args.jobs < 1:
@@ -77,11 +78,11 @@ def main() -> int:
     })
     records = []
     expected_turns = {
-        case.id: [turn.check.id if turn.check else None for turn in expand(case.turns, golden.padding_text)]
+        case.id: [turn.check.id if turn.check else None for turn in case.turns]
         for case in cases
     }
     expected_controls = {
-        case.id: [turn.check.id if turn.check else None for turn in expand(case.other_session, golden.padding_text)]
+        case.id: [turn.check.id if turn.check else None for turn in case.other_session]
         for case in cases if case.other_session
     }
     try:

@@ -41,7 +41,7 @@ def _library(client, name):
 
 
 def test_multi_library_create_list_and_archived_or_removed_scope(monkeypatch, tmp_path):
-    database = _database(monkeypatch, tmp_path)
+    _database(monkeypatch, tmp_path)
     with _client(monkeypatch) as client:
         first, second = [_library(client, name) for name in ("甲库", "乙库")]
         ordinary = _data(client.post(conversations), 201)
@@ -78,16 +78,16 @@ def test_multi_library_create_list_and_archived_or_removed_scope(monkeypatch, tm
         assert client.post(f"{url}/ask", json={"question": "请回答"}).status_code == 409
         assert _data(client.get(url))["title"] == "双库历史"
 
-        with closing(sqlite3.connect(database)) as connection:
-            connection.execute("update knowledge_bases set is_deleted = 1 where id = ?", (second,))
-            connection.commit()
+        _data(client.delete(f"{root}/knowledge-bases/{second}"))
         public = _data(client.get(conversations, params={"include_knowledge": "true"}))
         assert item_id in {item["id"] for item in public}
-        with closing(sqlite3.connect(database)) as connection:
-            connection.execute("update knowledge_bases set is_deleted = 1 where id = ?", (first,))
-            connection.commit()
+        _data(client.delete(f"{root}/knowledge-bases/{first}"))
+        assert _data(client.get(f"{root}/knowledge-bases")) == []
         public = _data(client.get(conversations, params={"include_knowledge": "true"}))
-        assert [item["id"] for item in public] == [ordinary["id"]]
+        assert {item["id"] for item in public} == {ordinary["id"], legacy["id"], item_id}
+        assert _data(client.get(url))["title"] == "双库历史"
+        assert client.post(f"{url}/ask", json={"question": "继续提问"}).status_code == 404
+        assert client.delete(f"{root}/knowledge-bases/0").status_code == 404
 
 
 def test_method_switch_rebuilds_from_raw_history_and_preserves_old_runs(monkeypatch, tmp_path):

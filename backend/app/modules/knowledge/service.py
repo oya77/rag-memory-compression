@@ -1,10 +1,12 @@
 """知识库规则、索引任务和问答可用的检索范围。"""
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import PureWindowsPath
 
+from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -16,7 +18,7 @@ from app.ai.rag.ingestion.parsing import (
     detect_file_type,
     parse_document,
 )
-from app.ai.rag.retrieval import qdrant
+from app.ai.rag.retrieval import hybrid, qdrant
 from app.core.database.session import get_session_factory
 from app.core.database.transaction import UnitOfWork
 from app.core.exceptions.errors import BusinessError
@@ -92,6 +94,14 @@ async def update_knowledge_base(
             setattr(row, field, value)
         await db.flush()
     return KnowledgeBaseView.model_validate(row)
+
+
+async def remove_knowledge_base(db: AsyncSession, kb_id: int) -> None:
+    repo = KnowledgeRepository(db)
+    async with UnitOfWork(db).transaction():
+        row = _require_base(await repo.lock_base(kb_id))
+        await repo.remove_base_documents(kb_id)
+        await repo.bases.mark_deleted(row)
 
 
 async def has_ordinary_base(db: AsyncSession) -> bool:
@@ -297,25 +307,53 @@ async def get_search_sources(db: AsyncSession, kb_ids: tuple[int, ...]) -> list[
     return sources
 
 
+async def followup_topics(db: AsyncSession, kb_ids: tuple[int, ...]) -> list[dict]:
+    topics = []
+    for source in await get_search_sources(db, kb_ids):
+        if not source.version_ids:
+            continue
+        names = await db.scalars(
+            select(DocumentVersion.filename)
+            .where(DocumentVersion.id.in_(source.version_ids[:16]))
+            .order_by(DocumentVersion.id)
+        )
+        topics.append({"name": source.name, "documents": list(names)})
+    return topics
+
+
 async def retrieve_scoped_chunks(
     db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k: int,
-) -> tuple[list[SearchSource], list[dict], bool]:
-    """刷新文档范围，计算一次查询向量，并记录实际用于检索的版本。"""
+    *, question: str, recent_questions: Sequence[str],
+) -> tuple[list[SearchSource], list[dict], bool, dict]:
+    """从有效版本做两路召回，再精排到回答所需片段数。"""
     async with db.begin():
         sources = await get_search_sources(db, kb_ids)
     if not any(source.version_ids for source in sources) or top_k <= 0:
-        return sources, [], False
+        return sources, [], False, {}
     vector, = await model.embed([query])
     # 嵌入模型响应前，资料可能已经归档、被移出或切换了版本。
     async with db.begin():
         sources = await get_search_sources(db, kb_ids)
-    scope = {source.id: source.version_ids for source in sources if source.version_ids}
+        scope = {source.id: source.version_ids for source in sources if source.version_ids}
+        version_ids = [version for versions in scope.values() for version in versions]
+        corpus = await KnowledgeRepository(db).retrieval_chunks(version_ids) if version_ids else []
+    if not scope:
+        return sources, [], True, {}
     names = {source.id: source.name for source in sources}
-    chunks = await qdrant.search_scoped_chunks(scope, vector, top_k)
+    limit = max(24, top_k * 2)
+    vectors, lexical = await asyncio.gather(
+        qdrant.search_scoped_chunks(scope, vector, limit),
+        run_in_threadpool(hybrid.bm25, corpus, query, limit),
+    )
+    candidates = hybrid.fuse(vectors, lexical)
+    chunks, ranking = await hybrid.rerank(candidates, question, query, recent_questions, top_k)
     return sources, [
         {**chunk, "knowledge_base_id": chunk["kb_id"], "knowledge_base_name": names[chunk["kb_id"]]}
         for chunk in chunks
-    ], True
+    ], True, {
+        "candidate_counts": {"vector": len(vectors), "bm25": len(lexical), "merged": len(candidates)},
+        "rerank": ranking,
+    }
 
 
 async def citation_statuses(db: AsyncSession, citations: Sequence[Mapping[str, object]]) -> list[dict]:

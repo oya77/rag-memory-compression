@@ -5,7 +5,7 @@ from math import ceil
 
 from .provenance import answer_checks, reload_check
 
-llm_fields = ("summary_usage", "route_usage", "answer_usage")
+llm_fields = ("summary_usage", "route_usage", "rerank_usage", "answer_usage")
 
 
 def _percentile(values: list[float], point: float) -> float | None:
@@ -23,7 +23,8 @@ def _usage(records: list[dict], mode: str) -> dict:
         values = [
             record.get(stage) or (
                 {"input_tokens": 0, "output_tokens": 0}
-                if mode == "replay" and stage == "answer_usage" and record["status"] == "fixture_history"
+                if (mode == "replay" and stage == "answer_usage" and record["status"] == "fixture_history")
+                or (stage == "rerank_usage" and stage not in record and record["status"] != "error")
                 else {}
             )
             for record in records
@@ -177,11 +178,16 @@ def aggregate(
             usage["memory_embedding_input_tokens_estimate"] = activity["embedding_tokens_estimate"]
         stats[name] = {
             "quality": _quality(checks, "ok"),
-            "answer_quality": _quality(checks, "answer_ok"),
+            "answer_quality": _quality(
+                [row for row in checks if row.get("score", {}).get("answer_ok") is not None], "answer_ok",
+            ),
             "early_quality": _quality([row for row in checks if row.get("early")], "ok"),
             "route_quality": _quality(checks, "route_ok"),
             "evidence_quality": _quality([row for row in checks if row.get("expected_route") == "knowledge"
                                            or row.get("route") == "knowledge"], "evidence_ok"),
+            "retrieval_quality": _quality(
+                [row for row in checks if row.get("expected_route") == "knowledge"], "retrieval_ok",
+            ) if mode == "e2e" else None,
             "critical_failures": [{"case": row["case"], "check": row["check"], "trial": row["trial"]}
                                   for row in checks if row.get("critical") and not _passed(row)],
             "control_failures": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"]}
@@ -294,23 +300,28 @@ def markdown(summary: dict) -> str:
     mode = "固定输入回放" if summary["mode"] == "replay" else "实际问答链路"
     status = {"passed": "通过", "failed": "未通过", "pending": "待验收"}[summary["completion"]["status"]]
     lines = [f"# 会话历史压缩评测 · {mode}", "", f"**{status}**", "",
-             "| 评测组 | 通过检查点 | 早期记忆 | LLM 输入 token | LLM 输出 token | 文档向量估算 | Mem0 向量估算 | 错误轮次 |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| 评测组 | 通过检查点 | 分流 | 召回 | 引用 | 早期记忆 | LLM 输入 token | LLM 输出 token | 文档向量估算 | Mem0 向量估算 | 错误轮次 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
 
     def display(number: int | None) -> str:
         return str(number) if number is not None else "未知"
+
+    def fraction(metric: dict | None) -> str:
+        return f"{metric['passed']}/{metric['count']}" if metric is not None else "不适用"
 
     for name, info in summary["strategies"].items():
         quality, early = info["quality"], info["early_quality"]
         usage = info["usage"]
         mem0 = display(usage.get("memory_embedding_input_tokens_estimate")) if name == "mem0" else "—"
         lines.append(
-            f"| {name} | {quality['passed']}/{quality['count']} | {early['passed']}/{early['count']} "
+            f"| {name} | {fraction(quality)} | {fraction(info['route_quality'])} "
+            f"| {fraction(info['retrieval_quality'])} | {fraction(info['evidence_quality'])} | {fraction(early)} "
             f"| {display(usage['input_tokens']['total'])} | {display(usage['output_tokens']['total'])} "
             f"| {display(usage['embedding_input_tokens_estimate'])} | {mem0} | {len(info['errors'])} |"
         )
     if summary["mode"] == "replay":
-        lines.extend(("", "固定回放仅检查点调用回答模型。其余轮次使用标准文本推进会话，压缩调用计入用量。"))
+        lines.extend(("", "固定回放仅在检查点调用回答模型，并使用标注的证据片段。其余轮次用参考文本推进会话。"))
+    lines.extend(("", "通过数为自动检查结果。开放式回答的含义可用逐轮记录中的 reference_answer 核对。"))
     if activity := summary["strategies"].get("llmlingua", {}).get("local_compression"):
         p50 = activity["prepare_ms_p50"]
         time = f"{p50:g} ms" if p50 is not None else "未知"

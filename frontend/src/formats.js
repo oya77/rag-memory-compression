@@ -1,5 +1,5 @@
 export const defaults = {
-  top_k: 5,
+  top_k: 3,
   rewrite: true,
   trigger_tokens: 4000,
   target_tokens: 2000,

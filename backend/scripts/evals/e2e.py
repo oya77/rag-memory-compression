@@ -11,7 +11,7 @@ from time import perf_counter
 
 import httpx
 
-from .dataset import Case, Document, Golden, Turn, expand
+from .dataset import Case, Document, Golden, Turn
 from .provenance import answer_checks, audit_answer, audit_reload, original_view, reload_check
 from .replay import ms, unknown_usage
 from .scoring import score
@@ -108,12 +108,13 @@ def _file(doc: Document) -> tuple:
     return (doc.file, doc.text.encode("utf-8"), "text/plain")
 
 
-async def _index(client: httpx.AsyncClient, kb_id: int, golden: Golden, case: Case) -> dict[str, int]:
+async def _index(client: httpx.AsyncClient, kb_id: int, golden: Golden, keys: list[str]) -> dict[str, int]:
+    result = await _request(client, "POST", f"/knowledge-bases/{kb_id}/documents",
+                            files=[("files", _file(golden.documents[key])) for key in keys])
+    docs = {doc["filename"]: doc for doc in result["items"]}
     ids = {}
-    for key in case.documents:
-        result = await _request(client, "POST", f"/knowledge-bases/{kb_id}/documents",
-                                files={"files": _file(golden.documents[key])})
-        doc, = result["items"]
+    for key in keys:
+        doc = docs[golden.documents[key].file]
         ids[key] = doc["id"]
         await _wait_index(client, kb_id, doc["id"], doc["latest_version"]["id"])
     return ids
@@ -176,6 +177,7 @@ def _completed(done: dict, ttft: float, elapsed: float) -> dict:
         "context_status": context.get("status"), "context_trace": context,
         "history_tokens_estimate": context.get("after_tokens"),
         "summary_usage": tokens.get("summary", unknown_usage), "route_usage": tokens.get("route", unknown_usage),
+        "rerank_usage": tokens.get("rerank", {"input_tokens": 0, "output_tokens": 0}),
         "answer_usage": tokens.get("answer", unknown_usage), "memory_usage": context.get("mem0"),
         "embedding_input_tokens_estimate": retrieval.get("embedding_input_tokens_estimate"),
         "retrieval": retrieval, "ttft_ms": ttft, "elapsed_ms": elapsed, "server_ms": done.get("complete_ms"),
@@ -188,6 +190,7 @@ def _row(case: Case, strategy: str, trial: int, index: int, turn: Turn, control:
     return {
         "mode": "e2e", "case": case.id, "strategy": strategy, "trial": trial, "turn": index, "control": control,
         "check": turn.check.id if turn.check else None, "expected_route": turn.check.route if turn.check else None,
+        "question": turn.user, "reference_answer": turn.assistant,
         "early": bool(turn.check and turn.check.early), "critical": bool(turn.check and turn.check.critical),
     }
 
@@ -246,7 +249,8 @@ async def _conversation(
         if result["status"] == "done":
             saved += 2
             if turn.check:
-                result["score"] = score(turn.check, result["answer"], result["route"], result["citations"], golden.documents)
+                result["score"] = score(turn.check, result["answer"], result["route"], result["citations"],
+                                        golden.documents, retrieval=result["retrieval"])
         emit({**row, **result})
 
 
@@ -255,25 +259,37 @@ async def run_e2e(
 ) -> None:
     gate = asyncio.Semaphore(jobs)
 
-    async def run(case: Case, strategy: str, trial: int) -> None:
-        async with gate:
-            server = Server(output / "stores" / f"{trial}-{case.id}-{strategy}", strategy)
-            try:
+    async def run(cases: list[Case], strategy: str, trial: int, name: str) -> None:
+        server = Server(output / "stores" / f"{trial}-{strategy}-{name}", strategy)
+        try:
+            async with gate:
                 client = await server.open()
-                kb = await _request(client, "POST", "/knowledge-bases", json={"name": case.title})
-                docs = await _index(client, kb["id"], golden, case)
-            except Exception as exc:
-                error = str(exc) or type(exc).__name__
-                for index, turn in enumerate(expand(case.turns, golden.padding_text), 1):
-                    emit({**_row(case, strategy, trial, index, turn, False), "status": "error", "error": error})
-            else:
-                if case.other_session:
-                    control = expand(case.other_session, golden.padding_text)
-                    await _conversation(server, client, kb["id"], docs, golden, case, control, strategy, trial, emit, control=True)
-                turns = expand(case.turns, golden.padding_text)
-                await _conversation(server, client, kb["id"], docs, golden, case, turns, strategy, trial, emit)
-            finally:
-                await server.close()
+                kb = await _request(client, "POST", "/knowledge-bases", json={"name": "上海图书馆读者服务"})
+                docs = await _index(client, kb["id"], golden, cases[0].documents or list(golden.documents))
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            for case in cases:
+                for control, turns in ((False, case.turns), (True, case.other_session)):
+                    for index, turn in enumerate(turns, 1):
+                        emit({**_row(case, strategy, trial, index, turn, control), "status": "error", "error": error})
+        else:
+            async def ask_case(case: Case) -> None:
+                async with gate:
+                    if case.other_session:
+                        await _conversation(server, client, kb["id"], docs.copy(), golden, case, case.other_session,
+                                            strategy, trial, emit, control=True)
+                    await _conversation(server, client, kb["id"], docs.copy(), golden, case, case.turns,
+                                        strategy, trial, emit)
 
-    await asyncio.gather(*(run(case, strategy, trial) for trial in range(1, repeats + 1) for case in cases
-                           for strategy in strategies[trial % len(strategies):] + strategies[:trial % len(strategies)]))
+            async with asyncio.TaskGroup() as group:
+                for case in cases:
+                    group.create_task(ask_case(case))
+        finally:
+            await server.close()
+
+    shared = [case for case in cases if not case.documents and not
+              any(turn.replace_before or turn.restart_before for turn in (*case.turns, *case.other_session))]
+    batches = [("corpus", shared)] if shared else []
+    batches.extend((case.id, [case]) for case in cases if case not in shared)
+    await asyncio.gather(*(run(batch, strategy, trial, name) for trial in range(1, repeats + 1)
+                           for strategy in strategies for name, batch in batches))

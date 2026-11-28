@@ -5,7 +5,7 @@ import { count, defaults } from './formats.js'
 
 const props = defineProps({ conversation: Object })
 
-const demo_question = '这个活动的代号和当前预算是什么？请分行写「代号」和「预算」。'
+const demo_question = '我要发到小组群了，帮我把最后确认的到馆时间和人数各写一行。'
 const methods = {
   full: '完整历史',
   recent: '仅近期',
@@ -143,7 +143,7 @@ function submit() {
   }
   const payload = { ...form, question: form.question.trim(), methods: [...form.methods] }
   if (form.source === 'conversation') payload.conversation_id = props.conversation.id
-  const title = form.source === 'demo' ? '蓝杉预算更正' : (props.conversation.title || '当前会话')
+  const title = form.source === 'demo' ? '东馆阅读空间走访' : (props.conversation.title || '当前会话')
   return run({ payload, title })
 }
 
@@ -170,7 +170,7 @@ onUnmounted(() => controller?.abort())
         <fieldset class="common-fields" :disabled="busy">
           <label class="form-field">历史来源
             <select v-model="form.source">
-              <option value="demo">黄金样例 · 蓝杉预算更正</option>
+              <option value="demo">东馆阅读空间走访</option>
               <option value="conversation" :disabled="!copied">复制当前会话</option>
             </select>
           </label>

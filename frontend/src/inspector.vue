@@ -17,6 +17,7 @@ const props = defineProps({
   documents: { type: Array, required: true },
   documentsLoaded: Boolean,
   reports: Object,
+  featuredReport: String,
   operation: Object,
   controlsBusy: Boolean,
   readonly: Boolean,
@@ -46,6 +47,7 @@ const blocks = [
 const stages = { queued: '等待处理', parsing: '解析与切片', embedding: '生成向量', indexing: '写入索引', complete: '索引就绪' }
 const method = computed(() => props.conversation?.compression_method ?? 'rolling')
 const memory = computed(() => props.conversation?.memory)
+const usage = computed(() => props.conversation?.token_usage)
 const items = computed(() => memory.value?.summary_items)
 const sources = computed(() => {
   let round = 0
@@ -109,6 +111,11 @@ const selected_comparison = ref(null)
 const reportCompareError = ref(null)
 const methodChoice = ref('rolling')
 const reportStatuses = { compressed: '已压缩', truncated: '已截断', fallback: '已回退', skipped: '已跳过' }
+const report_items = computed(() => {
+  const items = props.reports?.items ?? []
+  const current = items.find(report => report.id === props.featuredReport)
+  return current ? [current, ...items.filter(report => report.id !== current.id)] : items
+})
 const returnPanel = computed(() => props.panel === 'trace' && props.traceBack === 'reports' ? 'reports' : 'memory')
 
 watch([method, () => props.conversation?.id], ([value]) => { methodChoice.value = value }, { immediate: true })
@@ -195,7 +202,7 @@ const tokenNames = {
   input_tokens: '输入 token', output_tokens: '输出 token', total_tokens: '总 token',
   history_tokens: '历史 token', query_tokens: '问题 token', retrieval_tokens: '检索片段 token',
   context_tokens: '上下文 token', prompt_tokens: '提示词 token', completion_tokens: '回答 token',
-  summary: '摘要', compression: '历史压缩', route: '分流与改写', rewrite: '改写', answer: '回答', total: '整轮合计',
+  summary: '摘要', compression: '历史压缩', route: '分流与改写', rewrite: '改写', rerank: '检索精排', answer: '回答', total: '整轮合计',
 }
 const tokenRows = computed(() => {
   const explicit = run.value?.tokens || {}
@@ -283,6 +290,16 @@ function quick() {
             </div>
             <div class="budget-details"><div><span>压缩目标</span><strong>{{ count(stream?.params?.target_tokens ?? params.target_tokens) }} <small>token</small></strong></div><div><span>近期保留</span><strong>{{ count(stream?.params?.keep_turns ?? params.keep_turns) }} <small>轮</small></strong></div></div>
             <div class="budget-footer"><span>当前方式 · {{ method_name(method) }}</span><button class="button quiet compact" type="button" @click="emit('panel', 'settings')">调整参数 <span aria-hidden="true">↗</span></button></div>
+          </section>
+
+          <section class="panel-section compression-card" aria-label="累计模型用量">
+            <h3>累计模型用量 <span class="panel-muted">token</span></h3>
+            <div class="budget-details usage-details">
+              <div><span>输入</span><strong>{{ reported_tokens(usage?.input_tokens) }}</strong></div>
+              <div><span>输出</span><strong>{{ reported_tokens(usage?.output_tokens) }}</strong></div>
+              <div><span>合计</span><strong>{{ reported_tokens(usage?.total_tokens) }}</strong></div>
+            </div>
+            <p v-if="usage?.unknown_runs > 0" class="panel-muted">{{ count(usage.unknown_runs) }} 次用量未完整报告，以上为已知用量。</p>
           </section>
 
           <section class="panel-section compression-card operation-card" aria-label="会话压缩操作" :aria-busy="Boolean(operation?.busy)">
@@ -394,10 +411,10 @@ function quick() {
         <p v-if="reports?.error" class="error-text" role="alert">{{ reports.error }}</p>
         <p v-if="reports?.loading && !reports.items.length" class="panel-muted" role="status">正在加载压缩报告…</p>
         <p v-else-if="reports?.loaded && !reports.items.length" class="panel-muted">暂无压缩报告。执行立即压缩或等待会话触发自动压缩后，即可查看。</p>
-        <ol v-if="reports?.items.length" class="report-list">
-          <li v-for="report in reports.items" :key="report.id" class="panel-section compression-card report-card">
+        <ol v-if="report_items.length" class="report-list">
+          <li v-for="report in report_items" :id="report.id === featuredReport ? 'current-compression-report' : undefined" :key="report.id" :tabindex="report.id === featuredReport ? -1 : undefined" class="panel-section compression-card report-card">
             <div class="panel-line">
-              <h3>{{ report_source(report) }}</h3>
+              <h3>{{ report.id === featuredReport ? '本次压缩报告' : report_source(report) }}</h3>
               <span class="badge" :class="{ good: report.status === 'compressed', warning: report.status === 'fallback' }">{{ reportStatuses[report.status] ?? report.status }}</span>
             </div>
             <div class="panel-line panel-muted"><span>{{ method_name(report.method) }}</span><time :datetime="report.created_at">{{ timestamp(report.created_at) }}</time></div>
@@ -481,6 +498,12 @@ function quick() {
               <template v-else-if="block.key === 'retrieve'">
                 <p v-if="live && !retrieved">等待检索结果。</p>
                 <p v-else>召回 {{ count(retrieved?.length ?? 0) }} 条<span v-if="!live"> · 引用 {{ citations.length }} 条</span></p>
+                <p v-if="getStep('retrieve').candidate_counts">
+                  向量候选 {{ count(getStep('retrieve').candidate_counts.vector) }} 条 ·
+                  BM25 候选 {{ count(getStep('retrieve').candidate_counts.bm25) }} 条 ·
+                  去重后 {{ count(getStep('retrieve').candidate_counts.merged) }} 条
+                  <span v-if="getStep('retrieve').rerank?.status === 'fallback'"> · 使用融合排序</span>
+                </p>
                 <p v-if="getStep('retrieve').embedding_input_tokens_estimate != null">向量检索输入估算 {{ count(getStep('retrieve').embedding_input_tokens_estimate) }} token</p>
                 <button v-if="retrieved || (!live && route === 'knowledge')" class="button compact retrieval-link" type="button" @click="emit('panel', 'retrieval')">查看召回片段</button>
               </template>
@@ -624,6 +647,7 @@ function quick() {
 .budget-card .budget { height: 7px; background: #e7eee9; }
 .budget-card .budget i { background: var(--accent); }
 .budget-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 12px 0 0; border-top: 1px solid #eaf0ec; }
+.usage-details { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .budget-details > div { display: grid; gap: 4px; min-width: 0; }
 .budget-details span, .budget-footer { color: #71867a; font-size: 11px; }
 .budget-details strong { color: #294537; font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }

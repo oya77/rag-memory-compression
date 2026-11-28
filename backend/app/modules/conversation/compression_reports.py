@@ -99,6 +99,7 @@ async def _save_manual(
         "comparison": {"before": snapshot, "after": snapshot}, "elapsed_ms": elapsed_ms,
     }
     state = context.memory
+    switched = row.compression_method != context.compression_method
     tokens = _usage({"input_tokens": 0, "output_tokens": 0})
     if prepared is None:
         trace["warning"] = "完整历史方案保留全部原文" if context.compression_method == "full" else "当前历史已在压缩目标内"
@@ -111,24 +112,31 @@ async def _save_manual(
         if prepared.trace["status"] in ("compressed", "truncated", "unchanged"):
             state = prepared.memory
             await service._validate_sources(db, context, state)
-            saved = await service._get_memory(db, context.conversation_id)
-            service._set_memory(db, context.conversation_id, saved, asdict(state))
             trace.update(status="skipped" if prepared.trace["status"] == "unchanged" else prepared.trace["status"],
                          after_tokens=prepared.trace["after_tokens"])
             trace["comparison"]["after"] = _snapshot(trace["after_tokens"], state, prepared.trace["retained_message_ids"])
         else:
             trace.update(status="fallback", warning="本次压缩未完成，已保留现有会话历史")
+
+    if trace["status"] == "fallback" and switched:
+        state = service._memory_state(await service._get_memory(db, context.conversation_id))
+    elif trace["status"] != "fallback" and (prepared is not None or switched):
+        saved = await service._get_memory(db, context.conversation_id)
+        service._set_memory(db, context.conversation_id, saved, asdict(state))
+        row.compression_method = context.compression_method
+
     run = CompressionRun(conversation_id=context.conversation_id, method=context.compression_method,
                          params=params.model_dump(), trace=trace, tokens=tokens)
     db.add(run)
     await db.flush()
     return {"report": _manual_report(run), "memory": service._memory_view(asdict(state)),
+            "compression_method": row.compression_method,
             "token_usage": await conversation_usage(db, context.conversation_id)}
 
 
-async def compress_now(db: AsyncSession, conversation_id: int, params: AskParams) -> dict:
+async def compress_now(db: AsyncSession, conversation_id: int, params: AskParams, *, method: str | None = None) -> dict:
     async with service.ask_guard(conversation_id):
-        context = await service.get_ask_context(db, conversation_id)
+        context = await service.get_ask_context(db, conversation_id, compression_method=method)
         started = perf_counter()
         before = count_history(context.messages, context.memory.summary)
         prepared = None

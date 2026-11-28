@@ -76,7 +76,6 @@ button:disabled { cursor: default; opacity: .52; }
   --mast-height: 60px;
   --toolbar-height: 54px;
   --nav-width: clamp(240px, 20vw, 280px);
-  --panel-width: clamp(320px, 26vw, 374px);
   position: relative;
   display: grid;
   grid-template: "mast mast" var(--mast-height) "nav toolbar" var(--toolbar-height) "nav work" minmax(0, 1fr) / var(--nav-width) minmax(0, 1fr);
@@ -97,19 +96,28 @@ button:disabled { cursor: default; opacity: .52; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 750; font-size: 15px; }
 .brand-mark {
   display: grid;
-  justify-items: center;
-  align-content: center;
-  gap: 3px;
+  place-items: center;
   flex: 0 0 31px;
   width: 31px;
   height: 31px;
   border: 1px solid var(--accent);
   border-radius: 7px;
   background: var(--accent);
+  color: var(--primary-fg);
+  font-size: 19px;
 }
-.brand-mark i { width: 14px; height: 2px; border-radius: 2px; background: var(--primary-fg); }
-.brand-mark i:nth-child(2) { width: 10px; }
-.brand-mark i:nth-child(3) { width: 6px; }
+.brand-mark i { position: relative; width: 1em; height: 1em; }
+.brand-mark i::before, .brand-mark i::after { content: ''; position: absolute; border-radius: .12em; }
+.brand-mark i::before { inset: .19em .04em .04em .21em; border: .075em solid #99dfc1; }
+.brand-mark i::after {
+  inset: .04em .21em .19em .04em;
+  border: .09em solid;
+  background:
+    linear-gradient(currentColor, currentColor) .07em .09em / .42em .06em no-repeat,
+    linear-gradient(currentColor, currentColor) .07em .23em / .32em .06em no-repeat,
+    linear-gradient(currentColor, currentColor) .07em .37em / .22em .06em no-repeat,
+    var(--accent);
+}
 .mast-status, .navigation-footer { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
 .mast-status { white-space: nowrap; }
 .mast-status i, .navigation-footer i { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
@@ -141,7 +149,6 @@ button:disabled { cursor: default; opacity: .52; }
 .toolbar button[aria-pressed="true"], .inspector-tabs button[aria-pressed="true"] { color: var(--text); border-color: var(--accent); font-weight: 700; }
 .toolbar button:hover, .inspector-tabs button:hover { color: var(--accent); }
 .workspace { grid-area: work; }
-.overlay { display: none; }
 
 .inspector { grid-area: inspector; display: flex; flex-direction: column; background: var(--side); border-left: 1px solid var(--border); }
 .inspector-heading { display: flex; justify-content: space-between; align-items: center; min-height: 58px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--header); }
@@ -233,22 +240,38 @@ button:disabled { cursor: default; opacity: .52; }
 .dialog-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .toast { position: fixed; bottom: 19px; left: 50%; z-index: 5; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 24px); padding: 8px 15px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-alt); color: var(--text); box-shadow: 0 6px 25px #14282026; }
 
-@media (min-width: 1030px) {
-  .shell.has-panel {
-    grid-template: "mast mast mast" var(--mast-height) "nav toolbar inspector" var(--toolbar-height) "nav work inspector" minmax(0, 1fr) / var(--nav-width) minmax(0, 1fr) var(--panel-width);
-  }
-}
+.inspector { position: absolute; z-index: 3; inset: var(--mast-height) 0 0 auto; width: min(100%, 410px); box-shadow: -8px 0 28px #19382a1a; }
+.overlay { position: absolute; display: block; z-index: 2; inset: var(--mast-height) 0 0; width: 100%; border: 0; }
+.chat-layout { --mast-height: 46px; --chat-heading-height: 54px; --nav-width: var(--chat-nav-width); }
+.chat-layout :is(.inspector, .overlay) { top: calc(var(--mast-height) + var(--chat-heading-height)); }
+.chat-layout.nav-open .overlay { top: var(--mast-height); }
+.sidebar-resizer { display: none; }
 
-@media (max-width: 1029px) {
-  .inspector { position: absolute; z-index: 3; top: var(--mast-height); right: 0; bottom: 0; width: min(100%, 410px); }
-  .overlay { position: absolute; display: block; z-index: 2; inset: var(--mast-height) 0 0; width: 100%; border: 0; }
+@media (min-width: 701px) {
+  .chat-layout { grid-template: "mast work" var(--mast-height) "nav work" minmax(0, 1fr) / var(--nav-width) minmax(0, 1fr); }
+  .chat-layout .masthead { padding-inline: 14px; border-right: 1px solid var(--border); background: var(--side); }
+  .chat-layout .mast-status { font-size: 0; gap: 0; }
+  .chat-layout :is(.inspector, .overlay) { top: var(--chat-heading-height); }
+  .sidebar-resizer {
+    position: absolute;
+    z-index: 1;
+    display: block;
+    inset: var(--mast-height) auto 0 calc(var(--nav-width) - 5px);
+    width: 10px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .sidebar-resizer::after { content: ''; position: absolute; inset: 0 calc(50% - 1px); background: transparent; }
+  .sidebar-resizer:hover::after, .sidebar-resizer:focus-visible::after, .resizing .sidebar-resizer::after { background: var(--accent); }
+  .chat-layout.resizing { cursor: col-resize; user-select: none; }
 }
 
 @media (max-width: 700px) {
   .shell { --mast-height: 53px; --toolbar-height: 48px; grid-template: "mast" var(--mast-height) "toolbar" var(--toolbar-height) "work" minmax(0, 1fr) / minmax(0, 1fr); }
+  .chat-layout { --mast-height: 46px; grid-template: "mast" var(--mast-height) "work" minmax(0, 1fr) / minmax(0, 1fr); }
   .masthead { padding: 0 12px; }
   .brand { gap: 7px; font-size: 14px; }
-  .brand-mark { flex-basis: 27px; width: 27px; height: 27px; }
+  .brand-mark { flex-basis: 27px; width: 27px; height: 27px; font-size: 17px; }
   .button.navigation-toggle { display: inline-flex; min-width: 40px; min-height: 40px; background: transparent; color: var(--accent); font-size: 16px; }
   .navigation { display: none; position: absolute; z-index: 3; top: var(--mast-height); left: 0; bottom: 0; width: min(90vw, 300px); }
   .nav-open .navigation { display: flex; }
@@ -256,4 +279,8 @@ button:disabled { cursor: default; opacity: .52; }
 }
 @media (max-width: 375px) {
   .mast-status { font-size: 0; }
+}
+
+@media (max-width: 480px) {
+  .chat-layout { --chat-heading-height: 90px; }
 }

@@ -13,11 +13,10 @@ from app.ai.memory.long_term import mem0_store
 from app.ai.memory.short_term.history import (
     HistoryMessage, MemoryState, PreparedHistory, count_history, model_messages, prepare_history,
 )
-from app.ai.rag.ingestion.parsing import parse_document
 from app.core.exceptions.errors import BusinessError
 from app.modules.conversation.schemas import AskParams
 
-from .dataset import Case, Golden, Turn, expand
+from .dataset import Case, Golden, Turn, annotated_chunks
 from .scoring import score
 
 skip_usage = {"input_tokens": 0, "output_tokens": 0}
@@ -91,19 +90,6 @@ async def _extractive_history(
     )
 
 
-def _chunks(golden: Golden, active: list[str]) -> list[dict]:
-    chunks = []
-    for key in active:
-        document = golden.documents[key]
-        parsed = parse_document(document.file, document.text.encode("utf-8"))
-        for chunk in parsed.chunks:
-            chunks.append({
-                "number": len(chunks) + 1, "file_name": document.file, "text": chunk.text,
-                "page": chunk.page, "section": chunk.section,
-            })
-    return chunks
-
-
 async def _model_answer(turn: Turn, route: str, history: list[dict], chunks: list[dict]) -> dict:
     started = perf_counter()
     if route == "knowledge" and not chunks:
@@ -165,13 +151,9 @@ async def _conversation(
     params = AskParams()
     full: tuple[HistoryMessage, ...] = ()
     states = {name: MemoryState() for name in ("rolling", "mem0", "llmlingua")}
-    active = list(case.documents)
-    chunks = _chunks(golden, active)
     needs_rolling = bool({"rolling", "recent", "mem0", "llmlingua"}.intersection(strategies))
     for index, turn in enumerate(turns, 1):
-        if swap := turn.replace_before:
-            active[active.index(swap.previous)] = swap.current
-            chunks = _chunks(golden, active)
+        chunks = annotated_chunks(turn.check, golden.documents) if turn.check else []
 
         prepared = {}
         contexts = {}
@@ -230,6 +212,7 @@ async def _conversation(
             emit({
                 "mode": "replay", "case": case.id, "trial": trial, "strategy": name, "turn": index,
                 "check": turn.check.id if turn.check else None, "expected_route": turn.check.route if turn.check else None,
+                "question": turn.user, "reference_answer": turn.assistant,
                 "critical": bool(turn.check and turn.check.critical),
                 "early": bool(turn.check and turn.check.early), "control": control,
                 "context_status": item.trace["status"] if item else ("error" if task is None else "baseline"),
@@ -260,10 +243,9 @@ async def run_replay(
         async with gate:
             scope = f"eval:{run_id}:{trial}:{case.id}"
             if case.other_session:
-                control = expand(case.other_session, golden.padding_text)
-                await _conversation(golden, case, control, scope + ":control", strategies, emit, trial, control=True)
-            turns = expand(case.turns, golden.padding_text)
-            await _conversation(golden, case, turns, scope, strategies, emit, trial)
+                await _conversation(golden, case, case.other_session, scope + ":control",
+                                    strategies, emit, trial, control=True)
+            await _conversation(golden, case, case.turns, scope, strategies, emit, trial)
 
     try:
         async with asyncio.TaskGroup() as group:

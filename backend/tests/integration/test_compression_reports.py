@@ -22,7 +22,7 @@ def _data(response, status=200):
     return response.json()["data"]
 
 
-def _provider(monkeypatch, source, *, invalid=False):
+def _provider(monkeypatch, source, *, invalid=False, fact="蓝杉预算 180 元"):
     monkeypatch.setattr(qdrant, "_client", AsyncQdrantClient(location=":memory:"))
     monkeypatch.setattr(model, "token_count", len)
     monkeypatch.setattr(model, "token_tail", lambda text, size: text[-size:] if size > 0 else "")
@@ -35,7 +35,7 @@ def _provider(monkeypatch, source, *, invalid=False):
         assert purpose == "summary"
         return model.ModelResult(
             "摘要无效" if invalid else json.dumps({"items": [
-                {"text": "蓝杉预算 180 元", "source_message_ids": source},
+                {"text": fact, "source_message_ids": source},
             ]}, ensure_ascii=False), 9, 3,
         )
 
@@ -119,6 +119,45 @@ def test_failed_manual_report_keeps_history_and_counts_retry_cost(monkeypatch):
         after = _data(client.get(url))
         assert after["messages"] == before["messages"] and after["memory"] == before["memory"]
         assert result["token_usage"]["total_tokens"] == 48
+
+
+def test_manual_method_switch_preserves_originals_and_keeps_previous_method_on_fallback(monkeypatch):
+    sources = []
+    _provider(monkeypatch, sources, fact="用户叫林晓")
+
+    async def unavailable(*args):
+        raise RuntimeError("本地权重不可用")
+
+    monkeypatch.setattr(llmlingua_history, "compress_history", unavailable)
+    with TestClient(create_app()) as client:
+        created = _data(client.post(root, json={"compression_method": "full"}), 201)
+        url = f"{root}/{created['id']}"
+        first = _ask(client, url, "我叫林晓。" + "甲" * 140)
+        sources.append(first["user_message"]["id"])
+        before = _data(client.get(url))
+
+        result = _data(client.post(f"{url}/compress", json={"params": params, "compression_method": "rolling"}))
+        assert result["compression_method"] == "rolling"
+        assert result["report"]["method"] == "rolling" and result["report"]["status"] == "compressed"
+        after = _data(client.get(url))
+        assert after["compression_method"] == "rolling"
+        assert after["messages"] == before["messages"]
+        assert after["memory"] == result["memory"]
+
+        fallback = _data(client.post(f"{url}/compress", json={"params": params, "compression_method": "llmlingua"}))
+        assert fallback["report"]["method"] == "llmlingua" and fallback["report"]["status"] == "fallback"
+        assert fallback["compression_method"] == "rolling" and fallback["memory"] == after["memory"]
+        current = _data(client.get(url))
+        assert current["compression_method"] == "rolling" and current["memory"] == after["memory"]
+        assert current["messages"] == before["messages"]
+
+        async def answer_from_memory(messages):
+            assert any("用户叫林晓" in message["content"] for message in messages)
+            yield model.ModelDelta("你叫林晓。")
+            yield model.ModelDelta("", 20, 4)
+
+        monkeypatch.setattr(model, "stream", answer_from_memory)
+        assert _ask(client, url, "我是谁？")["message"]["content"] == "你叫林晓。"
 
 
 def test_usage_retains_known_stage_counts_from_incomplete_turn():

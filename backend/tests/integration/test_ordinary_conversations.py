@@ -31,6 +31,8 @@ def offline(monkeypatch):
         state["calls"].append(purpose)
         if purpose == "route":
             return model.ModelResult('{"route":"knowledge","query":"A 型电池保修期"}')
+        if purpose == "citation":
+            return model.ModelResult('{"1":[{"number":1,"quote":"保修期为 12 个月"}]}', 80, 8)
         assert purpose == "summary" and state["summary"] is not None
         return model.ModelResult(json.dumps({"items": [state["summary"]]}, ensure_ascii=False), 50, 10)
 
@@ -136,7 +138,7 @@ def test_ordinary_ask_skips_document_path_even_for_explicit_knowledge_wording(mo
         assert linked_trace["route"]["route"] == "knowledge"
         assert linked_trace["retrieve"]["chunks"][0]["text"] == source
         assert answer["message"]["citations"][0]["text"] == source
-        assert offline["calls"] == ["route"]
+        assert offline["calls"] == ["route", "citation"]
         assert offline["embeds"] == [source, request]
         assert [row["id"] for row in _data(client.get(f"{root}/conversations"))] == [ordinary["id"]]
         assert [row["id"] for row in _data(client.get(f"{root}/knowledge-bases/{kb}/conversations"))] == [linked["id"]]

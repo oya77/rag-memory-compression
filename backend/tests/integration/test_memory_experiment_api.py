@@ -13,7 +13,7 @@ from app.ai.memory.long_term import llmlingua_adapter, mem0_store
 from app.ai.rag.retrieval import qdrant
 from app.core.exceptions.errors import BusinessError
 from app.main import create_app
-from scripts.evals.dataset import Turn, expand, load_golden
+from scripts.evals.dataset import load_golden
 
 root = "/api/v1"
 experiment_url = f"{root}/memory-experiments/run"
@@ -111,11 +111,7 @@ def test_experiment_uses_five_actual_inputs_without_writing_source_conversation(
 
 def test_demo_snapshot_matches_frozen_fixture_and_only_exact_question_is_scored(monkeypatch):
     golden, _ = load_golden()
-    case = next(item for item in golden.cases if item.id == "budget_changes")
-    index = next(index for index, turn in enumerate(case.turns)
-                 if isinstance(turn, Turn) and turn.check and turn.check.id == "corrected")
-    checkpoint = case.turns[index]
-    history = expand(case.turns[:index], golden.padding_text)
+    history, checkpoint = golden.demo()
     expected = [
         {"id": index + 1, "role": role, "content": text}
         for index, (role, text) in enumerate(
@@ -124,7 +120,7 @@ def test_demo_snapshot_matches_frozen_fixture_and_only_exact_question_is_scored(
     ]
 
     async def stream(_messages):
-        yield model.ModelDelta(checkpoint.assistant)
+        yield model.ModelDelta("⏰ 集合时间：周五 14:00\n👥 同行人数：3 人")
 
     async def unavailable(*args):
         raise BusinessError(503, "未安装可选模型")
@@ -134,9 +130,10 @@ def test_demo_snapshot_matches_frozen_fixture_and_only_exact_question_is_scored(
     monkeypatch.setattr(model, "token_count", len)
     monkeypatch.setattr(llmlingua_adapter, "compress_history", unavailable)
     with TestClient(create_app()) as client:
-        run = client.post(experiment_url, json={"methods": ["full", "llmlingua"]}).json()["data"]
+        run = client.post(experiment_url, json={"methods": ["full", "llmlingua"], "trigger_tokens": 3000}).json()["data"]
         assert run["history_messages"] == expected
         assert run["question"] == checkpoint.user
+        assert run["should_compress"]
         full, lingua = run["results"]
         assert full["check"]["status"] == "pass"
         assert full["usage"]["input_tokens"] is None

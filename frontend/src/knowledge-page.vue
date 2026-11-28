@@ -34,7 +34,7 @@ const sections = computed(() => [
 ])
 const labels = {
   create: '新建知识库', rename: '重命名知识库', archive: '归档知识库',
-  restore: '恢复知识库', remove: '移出文档',
+  restore: '恢复知识库', remove: '移出文档', delete: '删除知识库',
 }
 const stages = {
   queued: '等待处理', parsing: '解析与切块', embedding: '向量化',
@@ -147,6 +147,14 @@ async function save_action() {
       await api.removeDocument(item.id)
       notice.value = '文档已移出'
       await load_files()
+    } else if (kind === 'delete') {
+      await api.removeKnowledgeBase(item.id)
+      if (detail) {
+        window.location.assign(home)
+        return
+      }
+      libraries.value = libraries.value.filter(library => library.id !== item.id)
+      notice.value = '知识库已删除'
     } else {
       const payload = kind === 'rename' ? { name: value } : { archived: kind === 'archive' }
       const updated = await api.updateKnowledgeBase(item.id, payload)
@@ -226,7 +234,7 @@ onBeforeUnmount(() => {
 <template>
   <header class="knowledge-header">
     <a :href="home" class="brand">
-      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="brand-mark" aria-hidden="true"><i></i></span>
       <span>知识库管理</span>
     </a>
     <a class="button" href="/">返回工作台</a>
@@ -263,6 +271,7 @@ onBeforeUnmount(() => {
               <button class="button" type="button" :aria-label="`${item.archived ? '恢复' : '归档'} ${item.name}`" @click="show_action(item.archived ? 'restore' : 'archive', item)">
                 {{ item.archived ? '恢复' : '归档' }}
               </button>
+              <button class="button danger" type="button" :aria-label="`删除 ${item.name}`" @click="show_action('delete', item)">删除</button>
             </div>
           </li>
         </ul>
@@ -295,6 +304,7 @@ onBeforeUnmount(() => {
             <button class="button" type="button" :disabled="files_busy" @click="show_action(library.archived ? 'restore' : 'archive', library)">
               {{ library.archived ? '恢复知识库' : '归档知识库' }}
             </button>
+            <button class="button danger" type="button" :disabled="files_busy" @click="show_action('delete', library)">删除知识库</button>
           </div>
         </div>
       </template>
@@ -314,11 +324,12 @@ onBeforeUnmount(() => {
         <input ref="name_field" v-model="name" maxlength="120" :disabled="action_busy" autofocus required>
       </label>
       <p v-else-if="action.kind === 'remove'">将「{{ action.item.filename }}」从当前知识库移出？</p>
+      <p v-else-if="action.kind === 'delete'">删除「{{ action.item.name }}」？库内文档将从检索中移除，历史会话和引用仍可查看。</p>
       <p v-else>确认{{ action.kind === 'archive' ? '归档' : '恢复' }}「{{ action.item.name }}」？</p>
       <p v-if="action_error" class="error-text" role="alert">{{ action_error }}</p>
       <div class="dialog-actions">
         <button class="button" type="button" :disabled="action_busy" @click="action_dialog.close()">取消</button>
-        <button class="button" :class="action.kind === 'remove' ? 'danger' : 'primary'" type="submit" :disabled="action_busy">
+        <button class="button" :class="['remove', 'delete'].includes(action.kind) ? 'danger' : 'primary'" type="submit" :disabled="action_busy">
           {{ action.kind === 'create' ? '创建' : action.kind === 'rename' ? '保存' : labels[action.kind] }}
         </button>
       </div>

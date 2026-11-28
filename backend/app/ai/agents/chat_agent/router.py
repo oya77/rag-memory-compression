@@ -6,12 +6,19 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.agents.chat_agent.followups import suggest_followups
 from app.ai.agents.chat_agent.service import ask_events
 from app.core.database.session import get_db
+from app.core.responses.response import ok
 from app.modules.conversation import service as conversation
 from app.modules.conversation.schemas import AskRequest
 
 router = APIRouter(tags=["问答"])
+
+
+@router.get("/conversations/{conversation_id}/followups/{answer_id}")
+async def followups(conversation_id: int, answer_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
+    return ok(await suggest_followups(db, conversation_id, answer_id))
 
 
 async def _ask_guard(conversation_id: int):
