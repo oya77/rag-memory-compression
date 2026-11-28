@@ -75,7 +75,7 @@ button:disabled { cursor: default; opacity: .52; }
 .shell {
   --mast-height: 60px;
   --toolbar-height: 54px;
-  --nav-width: 208px;
+  --nav-width: clamp(240px, 20vw, 280px);
   --panel-width: clamp(320px, 26vw, 374px);
   position: relative;
   display: grid;
@@ -126,16 +126,6 @@ button:disabled { cursor: default; opacity: .52; }
 .return-session { justify-content: flex-start; }
 .session-scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-status { padding: 7px 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
-.session-list { display: grid; gap: 4px; margin: 5px 0 0; padding: 0; list-style: none; }
-.session-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px; border: 1px solid transparent; border-radius: 7px; }
-.session-list li:hover, .session-list li.selected { background: #e0efe8; border-color: #c9dfd4; }
-.session-list li.selected { box-shadow: inset 2px 0 var(--accent); }
-.session-select { min-height: 38px; min-width: 0; display: flex; align-items: center; gap: 8px; text-align: left; background: transparent; border: 0; padding: 5px 4px 5px 9px; color: var(--muted); font-size: 13px; }
-.session-select i { width: 12px; height: 10px; flex-shrink: 0; border: 1px solid currentColor; border-radius: 3px; opacity: .7; }
-.session-select span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.selected .session-select { color: var(--text); font-weight: 650; }
-.session-more { align-self: center; }
-.button.session-more { min-width: 25px; min-height: 25px; font-size: 16px; }
 .navigation-footer { margin-top: auto; padding: 3px 4px; }
 
 .toolbar {
@@ -259,8 +249,8 @@ button:disabled { cursor: default; opacity: .52; }
   .masthead { padding: 0 12px; }
   .brand { gap: 7px; font-size: 14px; }
   .brand-mark { flex-basis: 27px; width: 27px; height: 27px; }
-  .button.navigation-toggle { display: inline-flex; min-width: 30px; min-height: 30px; background: transparent; color: var(--accent); font-size: 16px; }
-  .navigation { display: none; position: absolute; z-index: 3; top: var(--mast-height); left: 0; bottom: 0; width: min(90vw, 274px); }
+  .button.navigation-toggle { display: inline-flex; min-width: 40px; min-height: 40px; background: transparent; color: var(--accent); font-size: 16px; }
+  .navigation { display: none; position: absolute; z-index: 3; top: var(--mast-height); left: 0; bottom: 0; width: min(90vw, 300px); }
   .nav-open .navigation { display: flex; }
   .toolbar { padding-inline: 12px; }
 }

@@ -20,6 +20,7 @@ const compare_id = ref(null)
 const wide = window.matchMedia('(min-width: 1030px)')
 const navOpen = ref(false)
 const archiveView = ref(false)
+const query = ref('')
 const selectedTrace = ref(null)
 const traceBack = ref('memory')
 const selectedCitation = ref(null)
@@ -34,7 +35,13 @@ const chosenLibraries = ref([])
 const actionBusy = ref(false)
 const actionError = ref('')
 
-const visibleSessions = computed(() => sessions.value.filter(item => Boolean(item.archived) === archiveView.value))
+const search = computed(() => query.value.trim().toLocaleLowerCase())
+const visibleSessions = computed(() => sessions.value.filter(item =>
+  Boolean(item.archived) === archiveView.value &&
+  (!search.value || [item.title, sessionContext(item)].join(' ').toLocaleLowerCase().includes(search.value)),
+))
+const visibleLibraries = computed(() => libraries.value.filter(item => !search.value || item.name.toLocaleLowerCase().includes(search.value)))
+const currentLibraries = computed(() => knowledge_ids(conversation.value ?? selectedSession.value))
 const activeLibraries = computed(() => libraries.value.filter(item => !item.archived))
 const libraryIssue = computed(() => knowledgeState.value === 'unavailable' && !loading.libraries ? errors.libraries || '无法读取此会话的知识库。' : '')
 const chatIssue = computed(() => (!conversation.value && errors.sessions) || chatError.value || libraryIssue.value)
@@ -214,6 +221,7 @@ async function runAction(operation = 'save') {
     if (kind === 'sessionCreate') {
       const created = await createSession(value || null, method.value, chosenLibraries.value)
       if (!created) return
+      query.value = ''
       showView('chat')
       navOpen.value = false
     } else {
@@ -241,18 +249,28 @@ async function runAction(operation = 'save') {
     </header>
 
     <aside class="navigation" aria-label="会话和知识库">
-      <button class="button primary new-session" type="button" :disabled="loading.sessions || loading.sessionCreate" @click="openAction('sessionCreate')">＋ 新建会话</button>
+      <div class="navigation-head">
+        <button class="button primary new-session" type="button" :disabled="loading.sessions || loading.sessionCreate" @click="openAction('sessionCreate')"><span aria-hidden="true">＋</span>新建会话</button>
+        <div class="navigation-search" role="search" aria-label="搜索侧栏">
+          <i aria-hidden="true"></i>
+          <input v-model="query" type="search" aria-label="搜索会话或知识库" placeholder="搜索会话或知识库" autocomplete="off" @keydown.esc="query && $event.stopPropagation(); query = ''">
+          <button v-if="query" type="button" aria-label="清空搜索" @click="query = ''">×</button>
+        </div>
+      </div>
 
       <section class="session-tools" aria-labelledby="session-label">
         <div class="section-line">
-          <span id="session-label">会话列表</span>
-          <button class="button compact quiet" type="button" :aria-pressed="archiveView" :disabled="loading.sessions" @click="archiveView = !archiveView">归档</button>
+          <h2 id="session-label">会话 <span class="section-count">{{ visibleSessions.length }}</span></h2>
+          <div class="session-filter" role="group" aria-label="会话范围">
+            <button type="button" :aria-pressed="!archiveView" :disabled="loading.sessions" @click="archiveView = false">最近</button>
+            <button type="button" :aria-pressed="archiveView" :disabled="loading.sessions" @click="archiveView = true">归档</button>
+          </div>
         </div>
         <p v-if="loading.sessions && !sessions.length" class="side-status" role="status">正在加载会话…</p>
         <div v-else-if="errors.sessions" class="side-status" role="alert">
           {{ errors.sessions }} <button class="button quiet compact" type="button" @click="loadSessions(true)">重试</button>
         </div>
-        <p v-else-if="!visibleSessions.length" class="side-status">{{ archiveView ? '暂无归档会话' : '暂无会话' }}</p>
+        <p v-else-if="!visibleSessions.length" class="side-status">{{ search ? '未找到相关会话' : archiveView ? '暂无归档会话' : '暂无会话' }}</p>
         <ul v-else class="session-list">
           <li v-for="item in visibleSessions" :key="item.id" :class="{ selected: item.id === sessionId }">
             <button class="session-select" type="button" :aria-current="item.id === sessionId ? 'true' : undefined" :aria-label="item.title || '新会话'" :aria-describedby="'session-context-' + item.id" :title="item.title" @click="openSession(item.id)">
@@ -262,27 +280,32 @@ async function runAction(operation = 'save') {
                 <span :id="'session-context-' + item.id" class="session-context" :class="{ 'knowledge-context': knowledge_ids(item).length }" :title="sessionContext(item)">{{ sessionContext(item) }}</span>
               </span>
             </button>
-            <button class="button icon quiet session-more" type="button" :aria-label="'管理会话：' + (item.title || '新会话')" @click="openAction('sessionEdit', item)">···</button>
+            <button class="button icon quiet session-more" type="button" :aria-label="'管理会话：' + (item.title || '新会话')" title="管理会话" @click="openAction('sessionEdit', item)">···</button>
           </li>
         </ul>
       </section>
 
       <section class="knowledge-tools" aria-labelledby="knowledge-label">
         <div class="section-line">
-          <span id="knowledge-label">知识库</span>
-          <a class="button compact quiet" href="/knowledge-bases" target="_blank" rel="noopener">管理知识库 <span aria-hidden="true">↗</span></a>
+          <h2 id="knowledge-label">知识库 <span class="section-count">{{ visibleLibraries.length }}</span></h2>
+          <a class="knowledge-manage" href="/knowledge-bases" target="_blank" rel="noopener" aria-label="管理知识库，在新标签页打开">管理 <span aria-hidden="true">↗</span></a>
         </div>
         <p v-if="loading.libraries && !libraries.length" class="side-status" role="status">正在加载知识库…</p>
         <div v-else-if="errors.libraries" class="side-status" role="alert">
           {{ errors.libraries }} <button class="button quiet compact" type="button" @click="loadLibraries">重试</button>
         </div>
         <p v-else-if="!libraries.length" class="side-status">暂无知识库</p>
+        <p v-else-if="!visibleLibraries.length" class="side-status">未找到相关知识库</p>
         <ul v-else class="knowledge-list">
-          <li v-for="item in libraries" :key="item.id">
-            <a :href="'/knowledge-bases/' + item.id" target="_blank" rel="noopener" :title="item.name">
-              <span class="knowledge-name">{{ item.name }}</span>
-              <span v-if="item.archived" class="knowledge-state">已归档</span>
-              <span aria-hidden="true">↗</span>
+          <li v-for="item in visibleLibraries" :key="item.id">
+            <a :href="'/knowledge-bases/' + item.id" target="_blank" rel="noopener" :title="item.name + '（新标签页打开）'" :class="{ linked: currentLibraries.includes(item.id), archived: item.archived }">
+              <i class="knowledge-icon" aria-hidden="true"></i>
+              <span class="knowledge-label">
+                <span class="knowledge-name">{{ item.name }}</span>
+                <span v-if="item.archived" class="knowledge-state">已归档</span>
+                <span v-else-if="currentLibraries.includes(item.id)" class="knowledge-state">当前会话使用</span>
+              </span>
+              <span class="external-icon" aria-hidden="true">↗</span>
             </a>
           </li>
         </ul>
@@ -410,95 +433,95 @@ async function runAction(operation = 'save') {
 </template>
 
 <style scoped>
-.session-tools {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 100px;
+.navigation {
+  --nav-surface: #f7f9f8;
+  gap: 18px;
+  padding: 18px 14px 14px;
+  background: var(--nav-surface);
+  overflow: hidden;
 }
-
-.session-list {
-  overflow: auto;
-  align-content: start;
-  padding: 2px;
+.navigation-head { display: grid; gap: 12px; flex-shrink: 0; }
+.navigation .new-session {
+  justify-content: flex-start;
+  gap: 12px;
+  min-height: 44px;
+  padding: 9px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 2px 3px #133d2910;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
 }
-
-.session-select { padding-block: 6px; }
-
-.session-label {
-  display: grid;
-  justify-items: start;
-  gap: 3px;
-  min-width: 0;
-  width: 100%;
-}
-
-.session-title { max-width: 100%; }
-
-.session-context {
-  max-width: 100%;
-  padding: 1px 5px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.knowledge-context {
-  border-color: #bcd8c9;
-  background: var(--surface-alt);
-  color: var(--accent);
-}
-
-.knowledge-tools {
-  border-top: 1px solid var(--border);
-  padding-top: 10px;
-}
-
-.knowledge-list {
-  display: grid;
-  gap: 3px;
-  max-height: min(26vh, 160px);
-  margin: 4px 0 0;
-  padding: 2px;
-  overflow: auto;
-  list-style: none;
-}
-
-.knowledge-list a {
+.new-session > span { font-size: 22px; font-weight: 400; line-height: 1; }
+.navigation-search {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 4px 6px;
-  border-radius: 5px;
-  color: var(--text);
-  text-decoration: none;
-  font-size: 13px;
-}
-
-.knowledge-list a:hover {
-  background: var(--surface-alt);
-}
-
-.knowledge-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.knowledge-state {
+  gap: 9px;
+  min-height: 40px;
+  padding-left: 12px;
+  border: 1px solid #dfe6e2;
+  border-radius: 8px;
+  background: var(--surface);
   color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
-
-.knowledge-tools .button { text-decoration: none; }
-
+.navigation-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px #13665312; }
+.navigation-search > i { position: relative; flex: 0 0 12px; height: 12px; margin-right: 2px; border: 1.5px solid currentColor; border-radius: 50%; opacity: .65; }
+.navigation-search > i::after { content: ''; position: absolute; width: 5px; height: 1.5px; right: -4px; bottom: -2px; background: currentColor; transform: rotate(45deg); }
+.navigation-search input { width: 0; flex: 1; min-width: 0; padding: 9px 0; border: 0; outline: 0; background: transparent; font-size: 12px; }
+.navigation-search input::placeholder { color: #7b8a82; }
+.navigation-search input::-webkit-search-cancel-button { display: none; }
+.navigation-search button { flex: 0 0 40px; align-self: stretch; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 19px; }
+.navigation-search button:hover { color: var(--text); background: var(--surface-alt); }
+.navigation .section-line { min-height: 38px; flex-shrink: 0; padding: 0 7px 5px; gap: 10px; }
+.section-line h2 { display: flex; align-items: center; gap: 7px; font-size: 12px; line-height: 1.5; font-weight: 600; color: #5c7065; }
+.section-count { color: #89958e; font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.session-filter { display: flex; gap: 1px; }
+.session-filter button { position: relative; min-width: 40px; min-height: 40px; padding: 5px 8px; border: 0; border-radius: 6px; background: transparent; color: #7d8d83; font-size: 11px; }
+.session-filter button[aria-pressed='true'] { color: var(--accent); font-weight: 600; background: #e8eeea; }
+.session-filter button:hover:not(:disabled) { color: var(--text); background: #e8eeea; }
+.session-tools { display: flex; flex-direction: column; flex: 1 1 0; min-height: 96px; }
+.session-list { display: grid; flex: 1; align-content: start; min-height: 0; gap: 5px; overflow: auto; list-style: none; margin: 0; padding: 2px; }
+.session-list li { --row-surface: var(--nav-surface); position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 40px; gap: 0; border: 1px solid transparent; border-radius: 9px; background: var(--row-surface); transition: background-color 140ms ease, border-color 140ms ease; }
+.session-list li:hover, .session-list li:focus-within { --row-surface: #edf1ee; }
+.session-list li.selected { --row-surface: #e3efe8; border-color: #d5e5dc; box-shadow: none; }
+.session-list li.selected::before { content: ''; position: absolute; inset: 12px auto 12px -1px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
+.session-select { display: flex; align-items: flex-start; gap: 10px; min-width: 0; min-height: 64px; padding: 12px 2px 12px 12px; border: 0; border-radius: 8px; background: transparent; text-align: left; color: #64796c; font-size: 13px; }
+.session-select > i { position: relative; flex: 0 0 15px; width: 15px; height: 12px; margin-top: 4px; border: 1.4px solid currentColor; border-radius: 4px; }
+.session-select > i::after { content: ''; position: absolute; left: 3px; bottom: -4px; width: 5px; height: 5px; border-left: 1.4px solid currentColor; border-bottom: 1.4px solid currentColor; background: var(--row-surface); transform: skewY(-32deg); }
+.session-label { display: grid; gap: 5px; min-width: 0; width: 100%; }
+.session-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; color: #344a3d; font-weight: 500; line-height: 1.45; }
+.selected .session-title { color: #173d2d; font-weight: 650; }
+.selected .session-select { color: var(--accent); }
+.session-context { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7a8b80; font-size: 11px; line-height: 1.4; font-weight: 400; }
+.selected .session-context { color: #617d6c; }
+.navigation .session-more { align-self: start; min-width: 40px; min-height: 40px; margin-top: 4px; padding: 0; border: 0; border-radius: 7px; font-size: 20px; letter-spacing: 1px; color: #6d8175; opacity: 0; transition: opacity 140ms ease, background-color 140ms ease; }
+.session-list li:hover .session-more, .session-list li:focus-within .session-more, .selected .session-more { opacity: 1; }
+.navigation .session-more:hover { background: #d5e3da; color: #173d2d; }
+.knowledge-tools { display: flex; flex-direction: column; flex: 0 0 auto; min-height: 96px; max-height: 36%; padding-top: 13px; border-top: 1px solid #e1e7e3; }
+.knowledge-manage { display: inline-flex; align-items: center; gap: 5px; min-height: 40px; padding: 4px 6px; border-radius: 6px; color: #74857a; font-size: 11px; text-decoration: none; }
+.knowledge-manage:hover { color: var(--accent); background: #e8eeea; }
+.knowledge-manage > span { font-size: 14px; }
+.knowledge-list { display: grid; gap: 4px; min-height: 0; margin: 0; padding: 2px; overflow: auto; list-style: none; }
+.knowledge-list a { display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 9px 10px; border: 1px solid transparent; border-radius: 8px; color: #687e6f; text-decoration: none; transition: background-color 140ms ease; }
+.knowledge-list a:hover { background: #edf1ee; }
+.knowledge-list a:focus-visible { outline-offset: -1px; }
+.knowledge-icon { position: relative; flex: 0 0 25px; width: 25px; height: 27px; border: 1px solid #dce5df; border-radius: 5px; background: #fff; }
+.knowledge-icon::before { content: ''; position: absolute; inset: 5px auto 5px 5px; width: 2px; border-radius: 1px; background: #a4b5aa; }
+.knowledge-icon::after { content: ''; position: absolute; left: 11px; top: 8px; width: 7px; height: 1px; background: #9aac9f; box-shadow: 0 4px #9aac9f, 0 8px #9aac9f; }
+.linked .knowledge-icon { border-color: #bdd7c9; background: #eaf3ee; }
+.linked .knowledge-icon::before { background: var(--accent); }
+.knowledge-label { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.knowledge-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: #3f5648; font-size: 12px; line-height: 1.5; }
+.knowledge-state { color: var(--accent); font-size: 10px; line-height: 1.4; }
+.archived .knowledge-state { color: #8b948e; }
+.external-icon { flex-shrink: 0; align-self: center; color: #97a69c; font-size: 14px; }
+.knowledge-list a:hover .external-icon { color: var(--accent); }
+.session-list, .knowledge-list { scrollbar-width: thin; scrollbar-color: #d1ddd5 transparent; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.navigation .side-status { padding: 12px 9px; color: #7a8b80; font-size: 12px; }
+@media (hover: none) { .navigation .session-more { opacity: 1; } }
+@media (max-height: 540px) { .navigation { gap: 10px; padding-top: 12px; } .navigation-head { gap: 8px; } .knowledge-tools { padding-top: 6px; } .session-select { min-height: 56px; padding-block: 8px; } }
+@media (prefers-reduced-motion: reduce) { .navigation *, .navigation *::before, .navigation *::after { transition: none; } }
 .session-bases {
   display: grid;
   gap: 6px;
