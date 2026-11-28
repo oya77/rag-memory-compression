@@ -41,12 +41,12 @@ _ordinary_marker = "githubpro:internal:ordinary-conversations:v1"
 logger = get_logger("knowledge")
 
 
-def _is_ordinary(row: KnowledgeBase) -> bool:
+def is_ordinary_base(row: KnowledgeBase) -> bool:
     return row.id == ordinary_base_id and row.description == _ordinary_marker
 
 
 def _require_base(row: KnowledgeBase | None, *, writable: bool = False) -> KnowledgeBase:
-    if row is None or _is_ordinary(row):
+    if row is None or is_ordinary_base(row):
         raise BusinessError(404, "知识库不存在")
     if writable and row.archived:
         raise BusinessError(409, "请恢复知识库后继续操作")
@@ -55,7 +55,7 @@ def _require_base(row: KnowledgeBase | None, *, writable: bool = False) -> Knowl
 
 async def list_knowledge_bases(db: AsyncSession, archived: bool | None = None) -> list[KnowledgeBaseView]:
     rows = await KnowledgeRepository(db).list_bases(archived)
-    return [KnowledgeBaseView.model_validate(row) for row in rows if not _is_ordinary(row)]
+    return [KnowledgeBaseView.model_validate(row) for row in rows if not is_ordinary_base(row)]
 
 
 async def get_knowledge_base(db: AsyncSession, kb_id: int) -> KnowledgeBaseView:
@@ -89,7 +89,7 @@ async def update_knowledge_base(
 
 async def has_ordinary_base(db: AsyncSession) -> bool:
     row = await KnowledgeRepository(db).bases.get(ordinary_base_id, include_deleted=True)
-    return row is not None and _is_ordinary(row)
+    return row is not None and is_ordinary_base(row)
 
 
 async def ensure_ordinary_base(db: AsyncSession) -> int:
@@ -98,7 +98,7 @@ async def ensure_ordinary_base(db: AsyncSession) -> int:
         id=ordinary_base_id, name="普通会话", description=_ordinary_marker,
     ).on_conflict_do_nothing(index_elements=[KnowledgeBase.id]))
     row = await KnowledgeRepository(db).bases.get(ordinary_base_id)
-    if row is None or not _is_ordinary(row):
+    if row is None or not is_ordinary_base(row):
         raise BusinessError(409, "普通会话保留空间不可用，已有知识库保持原样")
     if row.archived:
         raise BusinessError(409, "普通会话空间不可用")
@@ -110,7 +110,7 @@ async def open_conversation_base(db: AsyncSession, kb_id: int) -> bool:
     row = await KnowledgeRepository(db).bases.get(kb_id)
     if row is None:
         raise BusinessError(404, "知识库不存在")
-    ordinary = _is_ordinary(row)
+    ordinary = is_ordinary_base(row)
     if row.archived:
         message = "普通会话空间不可用" if ordinary else "知识库已归档，请恢复后继续操作"
         raise BusinessError(409, message)
@@ -144,7 +144,7 @@ async def _lock_document(repo: KnowledgeRepository, document_id: int):
     if kb_id is None:
         raise BusinessError(404, "文档不存在")
     base = await repo.lock_base(kb_id)
-    if base is not None and _is_ordinary(base):
+    if base is not None and is_ordinary_base(base):
         raise BusinessError(404, "文档不存在")
     _require_base(base, writable=True)
     return await _document_row(repo, document_id)

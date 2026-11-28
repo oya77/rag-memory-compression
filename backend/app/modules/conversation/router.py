@@ -25,7 +25,9 @@ async def create_conversation(kb_id: int, db: db_session, payload: ConversationC
 
 
 @router.get("/conversations")
-async def list_ordinary_conversations(db: db_session, archived: bool | None = None):
+async def list_ordinary_conversations(db: db_session, archived: bool | None = None, include_knowledge: bool = False):
+    if include_knowledge:
+        return response.ok(await service.list_visible_conversations(db, archived))
     return response.ok(await service.list_ordinary_conversations(db, archived))
 
 

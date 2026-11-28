@@ -5,6 +5,7 @@ import { documentState } from './formats.js'
 const props = defineProps({
   documents: { type: Array, default: () => [] },
   knowledgeBase: Object,
+  heading: { type: String, default: '资料问答' },
   loading: Boolean,
   error: { type: String, default: '' },
   readonly: Boolean,
@@ -99,9 +100,9 @@ function replaceFile(event) {
 </script>
 
 <template>
-  <section class="documents-view" aria-label="资料问答" :aria-busy="loading || busy">
+  <section class="documents-view" :aria-label="heading" :aria-busy="loading || busy">
     <div class="document-heading">
-      <h1>资料问答</h1>
+      <h1>{{ heading }}</h1>
       <button v-if="!readonly" class="button primary" type="button" :disabled="busy" @click="uploadinput.click()">
         <span aria-hidden="true">＋</span> 上传文档
       </button>

@@ -123,6 +123,7 @@ export const api = {
   retryDocument: (id) => request(`/documents/${id}/retry`, { method: 'POST' }),
   removeDocument: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
   listConversations: (kb) => request(conversations_path(kb)),
+  listAllConversations: () => request('/conversations?include_knowledge=true'),
   createConversation: (kb, payload = {}) => request(conversations_path(kb), json('POST', payload)),
   getConversation: (id) => request(`/conversations/${id}`),
   updateConversation: (id, payload) => request(`/conversations/${id}`, json('PATCH', payload)),

@@ -5,10 +5,8 @@ import { answerRoute, count, method_name, retrievedChunks, routeName, traceStep 
 const props = defineProps({
   conversation: Object,
   knowledgeBase: Object,
+  libraryUnavailable: Boolean,
   allowStart: Boolean,
-  readyCount: Number,
-  documentsLoading: Boolean,
-  documentsError: String,
   params: { type: Object, required: true },
   stream: Object,
   loading: Boolean,
@@ -18,7 +16,7 @@ const props = defineProps({
   memoryOpen: Boolean,
 })
 
-const emit = defineEmits(['ask', 'memory', 'params', 'trace', 'retrieval', 'citation', 'compare', 'create', 'documents', 'refresh'])
+const emit = defineEmits(['ask', 'memory', 'params', 'trace', 'retrieval', 'citation', 'compare', 'create', 'refresh'])
 const transcript = ref(null)
 const draft = ref('')
 const submitted = ref(null)
@@ -52,7 +50,7 @@ const memory = computed(() => stream.value?.memory ?? props.conversation?.memory
 const tokens = computed(() => stream.value?.history_tokens ?? memory.value?.history_tokens ?? null)
 const trigger = computed(() => props.params.trigger_tokens)
 const compressions = computed(() => memory.value?.compressions ?? 0)
-const pending = computed(() => !sending.value && !archived.value && tokens.value > trigger.value)
+const pending = computed(() => !sending.value && !archived.value && !props.libraryUnavailable && tokens.value > trigger.value)
 const compression = computed(() => {
   if (stream.value?.phase === 'compress' || (stream.value?.steps?.history_compress?.status === 'running' && stream.value?.steps?.history_check?.should_compress)) return '压缩中'
   if (stream.value?.steps?.context?.compression_status === 'compressed') return '本轮已压缩'
@@ -102,7 +100,7 @@ function answerParts(message) {
 
 function send() {
   const question = draft.value.trim()
-  if (!question || archived.value || sending.value || props.loading || (!props.conversation && !props.allowStart)) return
+  if (!question || archived.value || props.libraryUnavailable || sending.value || props.loading || (!props.conversation && !props.allowStart)) return
   submitted.value = { id: props.conversation?.id ?? null, question }
   draft.value = ''
   emit('ask', question)
@@ -166,7 +164,10 @@ onMounted(() => {
     <header v-if="conversation" class="conversation-heading">
       <div>
         <h1>{{ conversation.title || '新会话' }}</h1>
-        <div class="conversation-meta">{{ knowledgeBase?.name ? `资料会话 · ${knowledgeBase.name}` : '普通会话' }} · {{ method_name(conversation.compression_method) }}</div>
+        <div class="conversation-meta">
+          {{ conversation.knowledge_base_id != null ? `知识库 · ${knowledgeBase?.name ?? conversation.knowledge_base_id}` : '普通会话' }}
+          <span v-if="knowledgeBase?.archived"> · 已归档</span> · {{ method_name(conversation.compression_method) }}
+        </div>
       </div>
       <div class="chat-controls">
         <button class="history" type="button" :aria-expanded="memoryOpen" :aria-label="`历史压缩，历史 ${count(tokens)} token，触发阈值 ${count(trigger)} token，${compression}`" @click="emit('memory')">
@@ -192,29 +193,16 @@ onMounted(() => {
 
         <p v-if="loading && !conversation" class="empty" role="status">正在加载会话…</p>
         <div v-else-if="!conversation && !error" class="empty welcome">
-          <h1>{{ knowledgeBase ? '开启资料会话' : '开始普通会话' }}</h1>
-          <template v-if="!knowledgeBase">
-            <p>发送消息即可开始。要选压缩方式，请先新建会话。</p>
-            <button type="button" class="button" :disabled="sending" @click="emit('create')">＋ 新建会话</button>
-          </template>
-          <p v-else-if="knowledgeBase.archived">此知识库已归档，可以回看已有会话。</p>
-          <template v-else>
-            <p>新建会话时选择滚动摘要或 Mem0。压缩完成后，可查看前后上下文和原话出处。</p>
-            <div class="welcome-actions">
-              <button type="button" class="button primary" @click="emit('create')">＋ 新建资料会话</button>
-              <button type="button" class="button" @click="emit('documents')">查看文档</button>
-            </div>
-          </template>
+          <h1>开始会话</h1>
+          <p>发送消息即可开始。要选压缩方式或使用知识库，请先新建会话。</p>
+          <button type="button" class="button" :disabled="sending" @click="emit('create')">＋ 新建会话</button>
         </div>
 
         <template v-if="conversation">
           <p v-if="loading" class="empty" role="status">正在加载会话…</p>
           <div v-else-if="!turns.length && !stream && !error" class="empty welcome-actions">
             <p v-if="archived">此会话暂无问答记录。</p>
-            <template v-else>
-              <p>输入消息开始对话。历史超出阈值后，下一轮提问会触发压缩。</p>
-              <button v-if="!readyCount && !documentsLoading" type="button" class="button quiet" @click="emit('documents')">{{ documentsError ? '查看资料状态' : '添加资料' }}</button>
-            </template>
+            <p v-else>输入消息开始对话。历史超出阈值后，下一轮提问会触发压缩。</p>
           </div>
 
           <article v-for="turn in turns" :key="turn.id" class="turn">
@@ -229,7 +217,7 @@ onMounted(() => {
                     type="button"
                     class="source-marker"
                     :aria-label="`查看引用 ${part.citation.number}`"
-                    @click="emit('citation', part.citation)"
+                    @click="emit('citation', part.citation, turn.answer.id)"
                   >{{ part.citation.number }}</button><strong v-else-if="part.bold">{{ part.text }}</strong><template v-else>{{ part.text }}</template></template></div>
               <div v-if="turn.answer.run || turn.answer.citations?.length" class="answer-tools">
                 <button
@@ -276,13 +264,13 @@ onMounted(() => {
           aria-label="输入问题"
           rows="2"
           maxlength="24000"
-          :placeholder="archived ? '恢复后可继续提问' : '输入你的问题…'"
-          :disabled="archived || loading || (!conversation && sending)"
+          :placeholder="archived ? '恢复后可继续提问' : libraryUnavailable ? '正在检查知识库状态' : '输入你的问题…'"
+          :disabled="archived || libraryUnavailable || loading || (!conversation && sending)"
           @keydown.enter="handleEnter"
         ></textarea>
         <div class="composer-actions">
-          <span class="composer-hint" role="status">{{ stream ? `${phase}…` : sending ? '正在处理问答…' : archived ? '归档期间可回看历史问答' : 'Enter 发送 · Shift + Enter 换行' }}</span>
-          <button class="button primary send" type="submit" :disabled="!draft.trim() || archived || sending || loading">
+          <span class="composer-hint" role="status">{{ stream ? `${phase}…` : sending ? '正在处理问答…' : archived ? '归档期间可回看历史问答' : libraryUnavailable ? '知识库未就绪' : 'Enter 发送 · Shift + Enter 换行' }}</span>
+          <button class="button primary send" type="submit" :disabled="!draft.trim() || archived || libraryUnavailable || sending || loading">
             {{ stream ? '回答中' : '发送' }} <span v-if="!stream" aria-hidden="true">↑</span>
           </button>
         </div>

@@ -133,6 +133,7 @@ const visibleBlocks = computed(() => blocks.filter(({ key }) => {
 }))
 const retrieved = computed(() => retrievedChunks(traceData.value))
 const citations = computed(() => props.trace?.message?.citations ?? [])
+const citationStatuses = computed(() => new Map(citations.value.filter(item => item.version_id != null).map(item => [item.version_id, item.status])))
 const source_items = computed(() => retrieved.value?.length ? retrieved.value : citations.value)
 const historical_tokens = computed(() => props.stream?.history_tokens ?? memory.value?.history_tokens ?? 0)
 const current_threshold = computed(() => props.stream?.params?.trigger_tokens ?? props.params.trigger_tokens)
@@ -195,7 +196,7 @@ function wasCited(item) {
 }
 
 function citeStatus(citation) {
-  const status = citation.status
+  const status = citationStatuses.value.get(citation.version_id) ?? citation.status
   if (['removed', 'deleted'].includes(status)) return '已移出'
   const document = props.documents.find(item => item.id === citation.document_id)
   if (props.documentsLoaded && citation.document_id != null && !document) return '已移出'

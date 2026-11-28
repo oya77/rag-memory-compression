@@ -1,5 +1,9 @@
 import { createApp } from 'vue'
-import app from './app.vue'
 import './style.css'
 
-createApp(app).mount('#app')
+const path = window.location.pathname.match(/^\/knowledge-bases(?:\/([^/]+))?\/?$/)
+const page = path ? import('./knowledge-page.vue') : import('./app.vue')
+
+page.then(({ default: app }) => {
+  createApp(app, path ? { libraryId: path[1] ?? null } : null).mount('#app')
+})

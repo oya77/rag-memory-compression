@@ -57,6 +57,7 @@
 | 知识库 | `GET/POST /knowledge-bases`、`PATCH /knowledge-bases/{kb_id}` |
 | 文档 | `GET/POST /knowledge-bases/{kb_id}/documents`、`GET/DELETE /documents/{id}`、`POST /documents/{id}/replace`、`POST /documents/{id}/retry` |
 | 普通会话 | `GET/POST /conversations` |
+| 统一会话列表 | `GET /conversations?include_knowledge=true` |
 | 知识库会话 | `GET/POST /knowledge-bases/{kb_id}/conversations` |
 | 会话详情与管理 | `GET/PATCH /conversations/{id}` |
 | 问答 | `POST /conversations/{id}/ask`，返回 SSE |

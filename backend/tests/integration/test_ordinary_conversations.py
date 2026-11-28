@@ -87,6 +87,7 @@ def test_empty_install_can_open_and_manage_ordinary_conversations_without_visibl
     database = _database(monkeypatch, tmp_path)
     with _client(monkeypatch) as client:
         assert _data(client.get(f"{root}/conversations")) == []
+        assert _data(client.get(f"{root}/conversations?include_knowledge=true")) == []
         assert _data(client.get(f"{root}/knowledge-bases")) == []
         with closing(sqlite3.connect(database)) as connection:
             assert connection.execute("select id from knowledge_bases").fetchall() == []
@@ -228,3 +229,59 @@ def test_existing_public_knowledge_base_at_zero_is_not_reclassified_or_rewritten
         assert (bound["scope"], bound["knowledge_base_id"]) == ("knowledge", 0)
         assert _data(client.get(f"{root}/knowledge-bases/0/documents")) == []
         assert _data(client.get(f"{root}/conversations")) == []
+        mixed, = _data(client.get(f"{root}/conversations?include_knowledge=true"))
+        assert (mixed["id"], mixed["scope"], mixed["knowledge_base_id"]) == (bound["id"], "knowledge", 0)
+
+
+def test_unified_list_orders_both_scopes_and_filters_only_archived_sessions(monkeypatch, tmp_path):
+    database = _database(monkeypatch, tmp_path)
+    url = f"{root}/conversations"
+    with _client(monkeypatch) as client:
+        active_kb = _data(client.post(f"{root}/knowledge-bases", json={"name": "资料库"}), 201)["id"]
+        archived_kb = _data(client.post(f"{root}/knowledge-bases", json={"name": "待归档库"}), 201)["id"]
+        deleted_kb = _data(client.post(f"{root}/knowledge-bases", json={"name": "软删除库"}), 201)["id"]
+
+        def create(kb_id=None):
+            path = url if kb_id is None else f"{root}/knowledge-bases/{kb_id}/conversations"
+            return _data(client.post(path), 201)["id"]
+
+        ordinary = create()
+        ordinary_archived = create()
+        knowledge = create(active_kb)
+        knowledge_in_archived_library = create(archived_kb)
+        knowledge_archived = create(active_kb)
+        in_deleted_library = create(deleted_kb)
+        deleted = create()
+        _data(client.patch(f"{url}/{ordinary_archived}", json={"archived": True}))
+        _data(client.patch(f"{url}/{knowledge_archived}", json={"archived": True}))
+        _data(client.patch(f"{root}/knowledge-bases/{archived_kb}", json={"archived": True}))
+
+        with closing(sqlite3.connect(database)) as connection:
+            connection.executemany("update conversations set activity_at = ? where id = ?", [
+                ("2026-11-28 04:00:00", ordinary),
+                ("2026-11-28 03:00:00", knowledge),
+                ("2026-11-28 03:00:00", knowledge_in_archived_library),
+                ("2026-11-28 02:00:00", ordinary_archived),
+                ("2026-11-28 01:00:00", knowledge_archived),
+                ("2026-11-28 05:00:00", in_deleted_library),
+                ("2026-11-28 05:00:00", deleted),
+            ])
+            connection.execute("update knowledge_bases set is_deleted = 1 where id = ?", (deleted_kb,))
+            connection.execute("update conversations set is_deleted = 1 where id = ?", (deleted,))
+            connection.commit()
+
+        rows = _data(client.get(url, params={"include_knowledge": "true"}))
+        assert [(item["id"], item["scope"], item["knowledge_base_id"]) for item in rows] == [
+            (ordinary, "conversation", None),
+            (knowledge_in_archived_library, "knowledge", archived_kb),
+            (knowledge, "knowledge", active_kb),
+            (ordinary_archived, "conversation", None),
+            (knowledge_archived, "knowledge", active_kb),
+        ]
+        active = _data(client.get(url, params={"include_knowledge": "true", "archived": "false"}))
+        assert [item["id"] for item in active] == [ordinary, knowledge_in_archived_library, knowledge]
+        archived = _data(client.get(url, params={"include_knowledge": "true", "archived": "true"}))
+        assert [item["id"] for item in archived] == [ordinary_archived, knowledge_archived]
+        default = _data(client.get(url))
+        assert [item["id"] for item in default] == [ordinary, ordinary_archived]
+        assert _data(client.get(url, params={"include_knowledge": "false"})) == default

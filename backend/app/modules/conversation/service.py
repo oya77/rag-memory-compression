@@ -16,6 +16,7 @@ from app.core.exceptions.errors import BusinessError
 from app.modules.conversation.models import Conversation, ConversationMemory, Message, QaRun
 from app.modules.conversation.schemas import ConversationCreate, ConversationUpdate
 from app.modules.knowledge import service as knowledge
+from app.modules.knowledge.models import KnowledgeBase
 
 active_asks: set[int] = set()
 
@@ -101,12 +102,16 @@ def _memory_view(memory: dict) -> dict:
     return {key: value for key, value in memory.items() if key != "mem0_records"}
 
 
-async def _list_conversations(db: AsyncSession, kb_id: int, archived: bool | None, *, ordinary: bool = False) -> list[dict]:
-    repo = RecordRepository(db, Conversation)
-    query = repo.query(Conversation.knowledge_base_id == kb_id)
+def _conversation_list_query(db: AsyncSession, archived: bool | None):
+    query = RecordRepository(db, Conversation).query()
     if archived is not None:
         query = query.where(Conversation.archived.is_(archived))
-    rows = await db.scalars(query.order_by(Conversation.activity_at.desc(), Conversation.id.desc()))
+    return query.order_by(Conversation.activity_at.desc(), Conversation.id.desc())
+
+
+async def _list_conversations(db: AsyncSession, kb_id: int, archived: bool | None, *, ordinary: bool = False) -> list[dict]:
+    query = _conversation_list_query(db, archived).where(Conversation.knowledge_base_id == kb_id)
+    rows = await db.scalars(query)
     return [_conversation_view(row, ordinary=ordinary) for row in rows]
 
 
@@ -119,6 +124,16 @@ async def list_ordinary_conversations(db: AsyncSession, archived: bool | None = 
     if not await knowledge.has_ordinary_base(db):
         return []
     return await _list_conversations(db, knowledge.ordinary_base_id, archived, ordinary=True)
+
+
+async def list_visible_conversations(db: AsyncSession, archived: bool | None = None) -> list[dict]:
+    # 与归属在同一查询中读取，首次创建普通会话时也能按标记正确识别。
+    query = (_conversation_list_query(db, archived)
+             .join(KnowledgeBase, Conversation.knowledge_base_id == KnowledgeBase.id)
+             .where(KnowledgeBase.is_deleted.is_(False))
+             .add_columns(KnowledgeBase))
+    rows = await db.execute(query)
+    return [_conversation_view(row, ordinary=knowledge.is_ordinary_base(base)) for row, base in rows]
 
 
 async def _create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate, *, ordinary: bool = False) -> dict:
