@@ -275,20 +275,21 @@ function quick() {
       <template v-if="panel === 'memory'">
         <p v-if="!conversation" class="panel-muted">选择会话后查看历史预算和压缩记录。</p>
         <template v-else>
-          <section class="panel-section compression-card" aria-label="历史预算">
+          <section class="panel-section compression-card budget-card" aria-label="历史预算">
             <div class="panel-line"><h3>历史预算</h3><span class="badge" :class="budget_status === '阈值内' ? 'good' : 'warning'">{{ budget_status }}</span></div>
             <div class="history-total"><strong>{{ count(historical_tokens) }}</strong><span class="panel-muted">/ {{ count(current_threshold) }} token</span></div>
             <div class="budget" role="meter" aria-label="历史 token 触发阈值" aria-valuemin="0" :aria-valuemax="current_threshold" :aria-valuenow="Math.min(historical_tokens, current_threshold)" :aria-valuetext="`${count(historical_tokens)} / ${count(current_threshold)} token`">
               <i :style="{ width: Math.min(100, historical_tokens * 100 / current_threshold) + '%' }"></i>
             </div>
-            <div class="panel-line panel-muted"><span>目标 {{ count(stream?.params?.target_tokens ?? params.target_tokens) }} token</span><span>优先保留 {{ count(stream?.params?.keep_turns ?? params.keep_turns) }} 轮</span></div>
-            <div class="panel-line"><span class="panel-muted">压缩方式 · {{ method_name(method) }}</span><button class="button quiet compact" type="button" @click="emit('panel', 'settings')">调整参数</button></div>
+            <div class="budget-details"><div><span>压缩目标</span><strong>{{ count(stream?.params?.target_tokens ?? params.target_tokens) }} <small>token</small></strong></div><div><span>近期保留</span><strong>{{ count(stream?.params?.keep_turns ?? params.keep_turns) }} <small>轮</small></strong></div></div>
+            <div class="budget-footer"><span>当前方式 · {{ method_name(method) }}</span><button class="button quiet compact" type="button" @click="emit('panel', 'settings')">调整参数 <span aria-hidden="true">↗</span></button></div>
           </section>
 
-          <section class="panel-section compression-card" aria-label="会话压缩操作" :aria-busy="Boolean(operation?.busy)">
+          <section class="panel-section compression-card operation-card" aria-label="会话压缩操作" :aria-busy="Boolean(operation?.busy)">
+            <div class="panel-line"><h3>压缩方式</h3></div>
             <div class="record-actions memory-method">
               <label class="form-field">
-                压缩方式
+                <span class="sr-only">选择压缩方式</span>
                 <select v-model="methodChoice" :disabled="readonly || controlsBusy">
                   <option value="rolling">滚动摘要</option>
                   <option value="mem0">Mem0</option>
@@ -303,7 +304,7 @@ function quick() {
             <p v-if="method === 'full'" class="panel-muted">每轮带入完整原话。生成报告可记录当前用量。</p>
             <p v-if="method === 'recent'" class="panel-muted">每轮按最近轮数和目标预算保留原话，截断结果自动保存报告。</p>
             <p v-if="method === 'llmlingua'" class="panel-muted">本地分类器抽取原话，逐段保留出处。抽取可能丢失早期名称、数字和更正，请结合报告核对。</p>
-            <div class="record-actions">
+            <div class="record-actions operation-actions">
               <button class="button primary compact" type="button" :disabled="readonly || controlsBusy || methodChoice !== method" @click="emit('compress')">{{ operation?.busy && operation.kind === 'compress' ? '正在处理…' : method === 'full' ? '生成报告' : method === 'recent' ? '应用窗口' : '立即压缩' }}</button>
               <button class="button compact" type="button" @click="emit('panel', 'reports')">查看压缩报告</button>
             </div>
@@ -312,10 +313,10 @@ function quick() {
             <p v-if="operation?.error" class="error-text" role="alert">{{ operation.error }}</p>
           </section>
 
-          <section class="panel-section compression-card" aria-label="压缩记录">
+          <section class="panel-section compression-card record-card" aria-label="压缩记录">
             <div class="panel-line"><h3>压缩记录</h3><span class="badge">{{ count(memory?.compressions ?? records.length) }} 次</span></div>
             <template v-if="record || memory?.compressions">
-              <div class="panel-line panel-muted"><span>历史 token</span><strong>节省 {{ record_saving }}</strong></div>
+              <div class="panel-line saving-line"><span>历史上下文 token</span><strong>节省 {{ record_saving }}</strong></div>
               <div class="record-meter"><span>压缩前</span><div class="bar before" aria-hidden="true"><span :style="{ width: record_before * 100 / record_scale + '%' }"></span></div><strong>{{ count(record_before) }}</strong></div>
               <div class="record-meter"><span>压缩后</span><div class="bar" aria-hidden="true"><span :style="{ width: record_after * 100 / record_scale + '%' }"></span></div><strong>{{ count(record_after) }}</strong></div>
               <div v-if="record" class="record-actions">
@@ -329,10 +330,10 @@ function quick() {
             <p v-else class="panel-muted">首次压缩成功后可查看前后用量及完整上下文。</p>
           </section>
 
-          <section class="panel-section compression-card" aria-label="本轮压缩流程">
+          <section class="panel-section compression-card stages-card" aria-label="本轮压缩流程">
             <div class="panel-line"><h3>本轮流程</h3><span v-if="live" class="badge warning">进行中</span></div>
             <template v-if="show_stages">
-              <details v-for="stage in history_stages" :key="stage.key" class="history-stage">
+              <details v-for="stage in history_stages" :key="stage.key" class="history-stage" :class="'stage-' + (stage.data?.status ?? 'waiting')">
                 <summary>
                   <strong>{{ stage.label }}</strong>
                   <span class="panel-muted">{{ stage_status[stage.data?.status] ?? '等待' }}</span>
@@ -394,7 +395,7 @@ function quick() {
         <p v-if="reports?.loading && !reports.items.length" class="panel-muted" role="status">正在加载压缩报告…</p>
         <p v-else-if="reports?.loaded && !reports.items.length" class="panel-muted">暂无压缩报告。执行立即压缩或等待会话触发自动压缩后，即可查看。</p>
         <ol v-if="reports?.items.length" class="report-list">
-          <li v-for="report in reports.items" :key="report.id" class="panel-section compression-card">
+          <li v-for="report in reports.items" :key="report.id" class="panel-section compression-card report-card">
             <div class="panel-line">
               <h3>{{ report_source(report) }}</h3>
               <span class="badge" :class="{ good: report.status === 'compressed', warning: report.status === 'fallback' }">{{ reportStatuses[report.status] ?? report.status }}</span>
@@ -402,12 +403,15 @@ function quick() {
             <div class="panel-line panel-muted"><span>{{ method_name(report.method) }}</span><time :datetime="report.created_at">{{ timestamp(report.created_at) }}</time></div>
             <div class="record-meter"><span>压缩前</span><div class="bar before" aria-hidden="true"><span :style="{ width: report_width(report, report.before_tokens) }"></span></div><strong>{{ count(report.before_tokens) }}</strong></div>
             <div class="record-meter"><span>压缩后</span><div class="bar" aria-hidden="true"><span :style="{ width: report_width(report, report.after_tokens) }"></span></div><strong>{{ count(report.after_tokens) }}</strong></div>
-            <p class="panel-muted">节省 {{ count(report.saved_tokens) }} token<span v-if="Number.isFinite(report.savings_ratio)"> · {{ percentage.format(report.savings_ratio) }}</span></p>
-            <dl class="token-list" aria-label="本次压缩模型用量">
-              <dt>模型输入 token</dt><dd>{{ reported_tokens(report.usage?.input_tokens) }}</dd>
-              <dt>模型输出 token</dt><dd>{{ reported_tokens(report.usage?.output_tokens) }}</dd>
-              <dt>模型合计 token</dt><dd>{{ reported_tokens(report.usage?.total_tokens) }}</dd>
-            </dl>
+            <p class="report-saving">节省 <strong>{{ count(report.saved_tokens) }}</strong> token<span v-if="Number.isFinite(report.savings_ratio)"> · {{ percentage.format(report.savings_ratio) }}</span></p>
+            <details class="report-usage">
+              <summary>模型用量 <span>{{ reported_tokens(report.usage?.total_tokens) }} token</span></summary>
+              <dl class="token-list" aria-label="本次压缩模型用量">
+                <dt>模型输入 token</dt><dd>{{ reported_tokens(report.usage?.input_tokens) }}</dd>
+                <dt>模型输出 token</dt><dd>{{ reported_tokens(report.usage?.output_tokens) }}</dd>
+                <dt>模型合计 token</dt><dd>{{ reported_tokens(report.usage?.total_tokens) }}</dd>
+              </dl>
+            </details>
             <p v-if="report.warning" class="panel-muted">{{ report.warning }}</p>
             <p v-if="report.llmlingua" class="panel-muted">本地分类器处理 {{ count(report.llmlingua.classifier_input_tokens) }} token · 保留 {{ count(report.llmlingua.retained_spans) }} 段 · 推理 {{ duration({ elapsed_ms: report.llmlingua.inference_ms }) }}</p>
             <div v-if="report.comparison || sources.get(report.message_id)?.run" class="record-actions">
@@ -603,8 +607,72 @@ function quick() {
 </template>
 
 <style scoped>
+.inspector { background: #f7f9f8; border-color: #e1e9e4; }
+.inspector-heading { min-height: 64px; padding: 12px 20px; border-color: #e7eeea; }
+.inspector-heading h2 { color: #203d30; font-size: 16px; font-weight: 650; letter-spacing: .01em; }
+.inspector-heading .button { min-width: 40px; min-height: 40px; border-radius: 8px; color: #6c8175; }
+.inspector-tabs { padding: 0 20px; border-color: #e4ebe7; background: var(--header); }
+.inspector-tabs button { min-height: 42px; font-size: 12px; }
+.inspector-content { gap: 14px; padding: 18px 16px 28px; scrollbar-width: thin; scrollbar-color: #d1ddd5 transparent; }
+.compression-card { gap: 12px; padding: 16px; border-color: #e0e9e3; border-radius: 12px; box-shadow: 0 2px 7px #1a403009; }
+.compression-card h3 { color: #294537; font-size: 13px; font-weight: 650; }
+.compression-card .badge { padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+.budget-card { gap: 14px; background: linear-gradient(160deg, #ffffff 55%, #f3f9f5 100%); }
+.history-total { align-items: baseline; gap: 7px; }
+.history-total strong { font-size: 30px; line-height: 1.15; letter-spacing: -.03em; }
+.history-total .panel-muted { font-size: 12px; }
+.budget-card .budget { height: 7px; background: #e7eee9; }
+.budget-card .budget i { background: var(--accent); }
+.budget-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 12px 0 0; border-top: 1px solid #eaf0ec; }
+.budget-details > div { display: grid; gap: 4px; min-width: 0; }
+.budget-details span, .budget-footer { color: #71867a; font-size: 11px; }
+.budget-details strong { color: #294537; font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.budget-details small { color: #71867a; font-size: 11px; font-weight: 400; }
+.budget-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.budget-footer .button { color: var(--accent); font-size: 11px; }
 .memory-method { align-items: end; }
 .memory-method label { flex: 1 1 115px; }
 .memory-method select { width: 100%; }
-.report-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.operation-card .memory-method select { min-height: 40px; margin-top: 0; border-color: #d9e5dd; border-radius: 8px; font-size: 13px; }
+.operation-card .memory-method > .button { min-height: 40px; padding-inline: 10px; }
+.operation-actions { padding-top: 4px; }
+.operation-actions .button { min-height: 38px; padding-inline: 12px; font-size: 12px; }
+.operation-card .panel-muted, .record-card .panel-muted { color: #71867a; font-size: 12px; line-height: 1.6; }
+.saving-line { color: #71867a; font-size: 12px; }
+.saving-line strong { color: var(--accent); font-variant-numeric: tabular-nums; }
+.record-meter { grid-template-columns: 48px minmax(0, 1fr) minmax(5ch, auto); gap: 9px; color: #71867a; }
+.record-meter .bar { height: 7px; border-radius: 5px; background: #edf2ee; }
+.record-meter .bar span { border-radius: inherit; }
+.record-meter .bar.before span { background: #9eb2a6; }
+.record-actions select { min-height: 38px; border-color: #dce7df; font-size: 12px; }
+.record-actions .button { border-radius: 8px; }
+.stages-card { gap: 0; }
+.stages-card > .panel-line { margin-bottom: 10px; }
+.history-stage { position: relative; padding: 0 0 0 18px; border-left: 1px solid #dfebe3; margin-left: 5px; }
+.history-stage::before { content: ''; position: absolute; top: 13px; left: -4px; width: 7px; height: 7px; border-radius: 50%; background: #bdcbc2; }
+.history-stage.stage-done::before { background: #438b69; }
+.history-stage.stage-running::before { background: #d39542; box-shadow: 0 0 0 3px #f8ebd9; }
+.history-stage.stage-fallback::before, .history-stage.stage-error::before { background: #c77b48; }
+.history-stage summary { min-height: 34px; align-items: center; gap: 6px; font-size: 12px; }
+.history-stage summary::before { content: none; }
+.history-stage summary strong { flex: 1 1 105px; color: #3d5748; font-weight: 550; }
+.history-stage summary > span, .history-stage summary > small { color: #84958a; font-size: 11px; }
+.history-stage summary::after { content: '⌄'; color: #8b9d91; font-size: 15px; }
+.history-stage[open] summary::after { transform: rotate(180deg); }
+.history-stage p { margin: 0 0 9px; color: #71867a; font-size: 12px; line-height: 1.6; }
+.history-stage:last-of-type { border-left-color: transparent; }
+.report-list { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.report-card { gap: 10px; }
+.report-card .panel-line.panel-muted { font-size: 11px; color: #819187; }
+.report-saving { padding-top: 2px; color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; }
+.report-saving strong { font-size: 15px; }
+.report-usage { padding: 9px 10px; border: 1px solid #e8efea; border-radius: 8px; background: #f8faf8; }
+.report-usage summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; list-style: none; color: #5d7366; font-size: 12px; }
+.report-usage summary::-webkit-details-marker { display: none; }
+.report-usage summary span { margin-left: auto; color: #71867a; font-variant-numeric: tabular-nums; }
+.report-usage summary::after { content: '⌄'; color: #8b9d91; font-size: 15px; }
+.report-usage[open] summary::after { transform: rotate(180deg); }
+.report-usage .token-list { margin-top: 10px; padding-top: 10px; border-top: 1px solid #e5eee8; font-size: 12px; }
+.report-card .record-actions .button { min-height: 38px; }
+@media (max-width: 700px) { .inspector-heading { min-height: 56px; padding-inline: 16px; } .inspector-content { padding: 14px 14px 24px; } }
 </style>

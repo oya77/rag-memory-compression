@@ -85,28 +85,29 @@ function jump(id) {
   width: min(940px, calc(100% - 24px));
   max-width: none;
   max-height: calc(100dvh - 24px);
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  padding: 22px;
+  border: 1px solid #dce7df;
+  border-radius: 16px;
+  box-shadow: 0 18px 60px #183d2926;
   background: var(--header);
   color: var(--text);
   overflow: auto;
 }
 
 .comparison-dialog::backdrop { background: rgb(16 39 31 / 40%); }
-.comparison-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 0; }
+.comparison-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0; padding: 12px 14px; border: 1px solid #e2ece6; border-radius: 10px; background: #f5f9f6; }
 .comparison-summary strong { color: var(--accent); }
 .comparison-switch { display: none; }
-.comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.comparison-side { display: grid; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 7px; }
-.comparison-bar { height: 5px; overflow: hidden; border-radius: 3px; background: var(--border); }
+.comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.comparison-side { display: grid; align-content: start; gap: 11px; min-width: 0; padding: 15px; border: 1px solid #e0e9e3; border-radius: 12px; background: #fff; }
+.comparison-bar { height: 7px; overflow: hidden; border-radius: 5px; background: #e5eee8; }
 .comparison-bar span { display: block; height: 100%; background: var(--accent); }
-.comparison-content { min-width: 0; max-height: min(54vh, 37rem); overflow: auto; display: grid; align-content: start; gap: 8px; padding: 10px; background: var(--canvas); border-radius: 5px; }
+.comparison-content { min-width: 0; max-height: min(54vh, 37rem); overflow: auto; display: grid; align-content: start; gap: 11px; padding: 14px; background: #f7faf8; border-radius: 9px; }
 .comparison-content h4 { margin: 0; font-size: 13px; }
 .comparison-content pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .comparison-messages { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .comparison-messages li + li { padding-top: 8px; border-top: 1px solid var(--border); }
-.comparison-messages .comparison-point { padding: 8px; border: 0; border-radius: 7px; background: var(--surface-alt); }
+.comparison-messages .comparison-point { padding: 12px; border: 1px solid #e3ede6; border-radius: 8px; background: #fff; }
 .comparison-source summary { color: var(--accent); cursor: pointer; font-size: 13px; }
 .comparison-source > div { margin-top: 7px; padding: 7px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
 
