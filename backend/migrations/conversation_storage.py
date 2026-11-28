@@ -10,7 +10,10 @@ async def upgrade_conversation_storage() -> None:
     if engine.dialect.name != "sqlite":
         return
     additions = {
-        "conversations": {"compression_method": "VARCHAR(16) NOT NULL DEFAULT 'rolling'"},
+        "conversations": {
+            "compression_method": "VARCHAR(16) NOT NULL DEFAULT 'rolling'",
+            "knowledge_base_ids": "JSON",
+        },
         "conversation_memory": {"summary_items": "JSON", "mem0_records": "JSON"},
     }
     async with engine.begin() as conn:

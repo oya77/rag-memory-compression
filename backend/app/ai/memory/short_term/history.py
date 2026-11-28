@@ -271,12 +271,12 @@ def fallback_window(
 
 async def prepare_history(
     messages: tuple[HistoryMessage, ...], state: MemoryState, params: AskParams, *, current_question: str = "",
-    progress: Progress | None = None,
+    progress: Progress | None = None, manual: bool = False,
 ) -> PreparedHistory:
     """计算实际带入的历史，摘要更新由成功问答的事务统一保存。"""
     started = begin(progress, "history_check")
     before = count_history(messages, state.summary)
-    compress = before > params.trigger_tokens
+    compress = before > (params.target_tokens if manual else params.trigger_tokens)
     report(progress, "history_check", "done", started=started, history_tokens=before,
            trigger_tokens=params.trigger_tokens, target_tokens=params.target_tokens, should_compress=compress)
     usage: dict[str, int | None] = {"input_tokens": 0, "output_tokens": 0}

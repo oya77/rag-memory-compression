@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -120,6 +120,25 @@ class KnowledgeRepository:
             )
             .order_by(Document.id)
         ))
+
+    async def search_rows(self, kb_ids: tuple[int, ...]):
+        result = await self.db.execute(
+            select(KnowledgeBase, DocumentVersion.id)
+            .outerjoin(Document, and_(Document.kb_id == KnowledgeBase.id, Document.is_deleted.is_(False)))
+            .outerjoin(DocumentVersion, and_(
+                DocumentVersion.id == Document.current_version_id,
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.is_deleted.is_(False),
+                DocumentVersion.status == "ready",
+            ))
+            .where(
+                KnowledgeBase.id.in_(kb_ids),
+                KnowledgeBase.archived.is_(False),
+                KnowledgeBase.is_deleted.is_(False),
+            )
+            .order_by(Document.id)
+        )
+        return result.all()
 
     async def citation_records(self, version_ids: set[int]) -> dict[int, tuple[bool, int | None]]:
         if not version_ids:

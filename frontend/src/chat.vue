@@ -1,12 +1,11 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { answerRoute, count, method_name, retrievedChunks, routeName, traceStep } from './formats.js'
+import { answerRoute, count, knowledge_ids, method_name, reported_tokens, retrievedChunks, routeName, traceStep } from './formats.js'
 
 const props = defineProps({
   conversation: Object,
-  knowledgeBase: Object,
-  libraryUnavailable: Boolean,
-  allowStart: Boolean,
+  knowledgeLabel: String,
+  knowledgeState: String,
   params: { type: Object, required: true },
   stream: Object,
   loading: Boolean,
@@ -16,7 +15,7 @@ const props = defineProps({
   memoryOpen: Boolean,
 })
 
-const emit = defineEmits(['ask', 'memory', 'params', 'trace', 'retrieval', 'citation', 'compare', 'create', 'refresh'])
+const emit = defineEmits(['ask', 'memory', 'params', 'reports', 'trace', 'retrieval', 'citation', 'compare', 'create', 'refresh'])
 const transcript = ref(null)
 const draft = ref('')
 const submitted = ref(null)
@@ -41,7 +40,9 @@ const stream = computed(() => {
   if (!props.conversation || props.conversation.id !== props.stream?.conversation_id) return null
   return props.stream
 })
-const archived = computed(() => props.knowledgeBase?.archived || props.conversation?.archived)
+const archived = computed(() => props.knowledgeState === 'archived' || props.conversation?.archived)
+const libraryUnavailable = computed(() => props.knowledgeState === 'unavailable')
+const usage = computed(() => props.conversation?.token_usage)
 const sending = computed(() => props.busy || Boolean(stream.value))
 const phase = computed(() => phases[stream.value?.phase] || phases.started)
 const currentRoute = computed(() => stream.value?.steps?.route?.route)
@@ -50,7 +51,7 @@ const memory = computed(() => stream.value?.memory ?? props.conversation?.memory
 const tokens = computed(() => stream.value?.history_tokens ?? memory.value?.history_tokens ?? null)
 const trigger = computed(() => props.params.trigger_tokens)
 const compressions = computed(() => memory.value?.compressions ?? 0)
-const pending = computed(() => !sending.value && !archived.value && !props.libraryUnavailable && tokens.value > trigger.value)
+const pending = computed(() => !sending.value && !archived.value && !libraryUnavailable.value && tokens.value > trigger.value)
 const compression = computed(() => {
   if (stream.value?.phase === 'compress' || (stream.value?.steps?.history_compress?.status === 'running' && stream.value?.steps?.history_check?.should_compress)) return '压缩中'
   if (stream.value?.steps?.context?.compression_status === 'compressed') return '本轮已压缩'
@@ -100,8 +101,8 @@ function answerParts(message) {
 
 function send() {
   const question = draft.value.trim()
-  if (!question || archived.value || props.libraryUnavailable || sending.value || props.loading || (!props.conversation && !props.allowStart)) return
-  submitted.value = { id: props.conversation?.id ?? null, question }
+  if (!question || archived.value || libraryUnavailable.value || sending.value || props.loading || !props.conversation) return
+  submitted.value = { id: props.conversation.id, question }
   draft.value = ''
   emit('ask', question)
 }
@@ -122,18 +123,14 @@ function jump(id) {
 
 defineExpose({ jump })
 
-watch(() => props.conversation?.id ?? null, (id, previous) => {
-  if (id != null && previous == null && props.busy && submitted.value?.id === null) {
-    submitted.value.id = id
-  } else {
-    draft.value = ''
-    submitted.value = null
-  }
+watch(() => props.conversation?.id, () => {
+  draft.value = ''
+  submitted.value = null
   highlighted.value = null
 })
 
 watch(() => props.error, error => {
-  if (error && !draft.value && submitted.value?.id === (props.conversation?.id ?? null)) {
+  if (error && !draft.value && submitted.value && submitted.value.id === props.conversation?.id) {
     draft.value = submitted.value.question
     submitted.value = null
   }
@@ -165,8 +162,7 @@ onMounted(() => {
       <div>
         <h1>{{ conversation.title || '新会话' }}</h1>
         <div class="conversation-meta">
-          {{ conversation.knowledge_base_id != null ? `知识库 · ${knowledgeBase?.name ?? conversation.knowledge_base_id}` : '普通会话' }}
-          <span v-if="knowledgeBase?.archived"> · 已归档</span> · {{ method_name(conversation.compression_method) }}
+          {{ knowledge_ids(conversation).length ? '知识库 · ' + knowledgeLabel : '普通会话' }} · {{ method_name(conversation.compression_method) }}
         </div>
       </div>
       <div class="chat-controls">
@@ -181,7 +177,17 @@ onMounted(() => {
         <button v-if="!memoryOpen" type="button" class="button settings" @click="emit('params')">
           <span class="sliders" aria-hidden="true"></span>参数
         </button>
+        <button type="button" class="button settings" @click="emit('reports')">压缩报告</button>
       </div>
+      <section class="usage-summary" aria-label="累计模型用量">
+        <strong>累计模型用量 <span class="panel-muted">token</span></strong>
+        <dl>
+          <div><dt>输入</dt><dd>{{ reported_tokens(usage?.input_tokens) }}</dd></div>
+          <div><dt>输出</dt><dd>{{ reported_tokens(usage?.output_tokens) }}</dd></div>
+          <div><dt>合计</dt><dd>{{ reported_tokens(usage?.total_tokens) }}</dd></div>
+        </dl>
+        <small v-if="usage?.unknown_runs > 0" class="panel-muted">{{ count(usage.unknown_runs) }} 次用量未完整报告，以上为已知用量。</small>
+      </section>
     </header>
 
     <div ref="transcript" class="transcript" :aria-busy="loading">
@@ -194,7 +200,7 @@ onMounted(() => {
         <p v-if="loading && !conversation" class="empty" role="status">正在加载会话…</p>
         <div v-else-if="!conversation && !error" class="empty welcome">
           <h1>开始会话</h1>
-          <p>发送消息即可开始。要选压缩方式或使用知识库，请先新建会话。</p>
+          <p>先新建会话并选择要查询的知识库。</p>
           <button type="button" class="button" :disabled="sending" @click="emit('create')">＋ 新建会话</button>
         </div>
 
@@ -257,7 +263,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <form v-if="conversation || allowStart" class="composer" @submit.prevent="send">
+    <form v-if="conversation" class="composer" @submit.prevent="send">
       <div class="composer-frame">
         <textarea
           v-model="draft"
@@ -265,7 +271,7 @@ onMounted(() => {
           rows="2"
           maxlength="24000"
           :placeholder="archived ? '恢复后可继续提问' : libraryUnavailable ? '正在检查知识库状态' : '输入你的问题…'"
-          :disabled="archived || libraryUnavailable || loading || (!conversation && sending)"
+          :disabled="archived || libraryUnavailable || loading"
           @keydown.enter="handleEnter"
         ></textarea>
         <div class="composer-actions">
@@ -344,7 +350,13 @@ onMounted(() => {
   border-bottom: 1px solid var(--border);
   background: var(--header);
 }
-.conversation-meta { color: var(--muted); font-size: 12px; }
+.conversation-meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.usage-summary { display: flex; flex: 1 1 100%; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 12px; }
+.usage-summary strong, .usage-summary dd { color: var(--text); }
+.usage-summary dl { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 0; }
+.usage-summary dl div { display: flex; align-items: baseline; gap: 4px; }
+.usage-summary dd { margin: 0; font-variant-numeric: tabular-nums; }
+.usage-summary small { font-size: 11px; }
 .conversation-heading h1, .welcome h1 { margin: 0 0 4px; font-size: clamp(20px, 2vw, 27px); overflow-wrap: anywhere; line-height: 1.25; }
 .empty { color: var(--muted); border-top: 1px solid var(--border); padding-top: 14px; }
 .welcome { margin-top: clamp(18px, 9vh, 120px); border-top: 0; }

@@ -1,6 +1,9 @@
 """验证 Mem0 压缩的覆盖边界、条件更正和故障回退。"""
 
 import asyncio
+import json
+
+import pytest
 
 from app.ai.llm.providers import dashscope as model
 from app.ai.memory.short_term import history as memory
@@ -64,3 +67,61 @@ def test_mem0_compresses_committed_older_turns_and_retires_corrected_value(monke
         assert "300" not in str(fallback.messages)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("second_source_is_valid", [True, False])
+def test_mem0_retries_invalid_sources_once_before_fallback(monkeypatch, second_source_is_valid):
+    from app.ai.memory.long_term import compression as mem0_memory
+
+    calls = []
+    writes = []
+    recalls = []
+
+    async def complete(messages, *, purpose):
+        assert purpose == "summary"
+        calls.append(messages[-1]["content"])
+        source = 3 if len(calls) == 2 and second_source_is_valid else 5
+        content = json.dumps({"items": [{"text": "新代号为绿荷。", "source_message_ids": [source]}]}, ensure_ascii=False)
+        return model.ModelResult(content, 120 + len(calls), 8)
+
+    async def put(_scope, _key, text):
+        writes.append(text)
+        return True
+
+    async def recall(_scope, keys, _question, *, limit=20):
+        recalls.append(keys)
+        return keys[:limit]
+
+    monkeypatch.setattr(model, "token_count", len)
+    monkeypatch.setattr(model, "token_tail", lambda text, size: text[-size:] if size > 0 else "")
+    monkeypatch.setattr(model, "complete", complete)
+    monkeypatch.setattr(mem0_memory.mem0_store, "put", put)
+    monkeypatch.setattr(mem0_memory.mem0_store, "recall", recall)
+
+    previous = {"text": "原代号为蓝杉。", "source_message_ids": [1]}
+    state = memory.MemoryState(
+        summary=previous["text"], summary_items=[previous], mem0_records=[{**previous, "key": "old"}],
+        covered_message_id=2, compressions=1,
+    )
+    messages = (
+        memory.HistoryMessage(3, "user", "新代号为绿荷。" + "甲" * 211),
+        memory.HistoryMessage(4, "assistant", "收到。"),
+        memory.HistoryMessage(5, "user", "换个话题。"),
+        memory.HistoryMessage(6, "assistant", "好。"),
+    )
+    params = AskParams(trigger_tokens=200, target_tokens=150, keep_turns=1)
+    result = asyncio.run(mem0_memory.prepare_mem0(messages, state, params, current_question="代号？", scope="one"))
+
+    assert len(calls) == 2
+    assert calls[0] in calls[1]
+    assert "摘要出处超出允许范围" in calls[1]
+    assert result.usage == {"input_tokens": 243, "output_tokens": 16}
+    if second_source_is_valid:
+        assert result.trace["status"] == "compressed"
+        assert result.memory.covered_message_id == 4
+        assert result.memory.summary_items == [{"text": "新代号为绿荷。", "source_message_ids": [3]}]
+        assert writes == ["新代号为绿荷。"] and len(recalls) == 1
+    else:
+        assert result.trace["status"] == "fallback"
+        assert result.memory == state
+        assert not writes and not recalls

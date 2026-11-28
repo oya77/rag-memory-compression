@@ -10,6 +10,15 @@ export function count(value) {
   return value == null ? '—' : Number(value).toLocaleString('zh-CN')
 }
 
+export function reported_tokens(value) {
+  return value == null ? '未报告' : count(value)
+}
+
+export function knowledge_ids(item) {
+  if (Array.isArray(item?.knowledge_base_ids)) return item.knowledge_base_ids
+  return item?.knowledge_base_id != null ? [item.knowledge_base_id] : []
+}
+
 export function location(item) {
   return [item.page != null && '第 ' + item.page + ' 页', item.section].filter(Boolean).join(' · ')
 }

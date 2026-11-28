@@ -26,6 +26,7 @@
 | `messages` | 完整问题与回答、回答使用的原文引用快照 |
 | `conversation_memory` | 当前压缩结果、逐条出处、覆盖消息编号、Mem0 生效条目、压缩前后 token 和累计压缩次数 |
 | `qa_runs` | 回答对应的生效参数、改写问题、检索结果、各步耗时和模型用量 |
+| `compression_runs` | 手动压缩报告、前后快照和模型用量 |
 
 ## 文档入库与版本切换
 
@@ -46,6 +47,8 @@
 
 成功压缩时，`qa_runs.trace.context.comparison` 留存前后摘要文本、按顺序排列的原话 ID 和各自的 token 计数。工作台从会话消息恢复完整原话。问答完成后可以重新打开会话查看当时的对比。
 
+已提交的自动压缩可以从问答记录读取报告。手动压缩在同一事务保存结果与报告，已满足预算时保存相应说明。会话累计用量覆盖已保存的问答和手动压缩，模型未返回的部分单独标记。
+
 问答先准备会话历史。普通会话直接流式回答。知识库会话按需分流、改写和检索有效文档版本，返回带引用的回答。资料不足时回答可确认的内容并指出缺口。链路记录保存对话分流、所有召回片段及其引用状态，以及摘要、分流与改写、生成回答的模型用量。检索步骤另外记录向量查询的输入 token 估算值。
 
 ## HTTP 接口
@@ -61,6 +64,7 @@
 | 知识库会话 | `GET/POST /knowledge-bases/{kb_id}/conversations` |
 | 会话详情与管理 | `GET/PATCH /conversations/{id}` |
 | 问答 | `POST /conversations/{id}/ask`，返回 SSE |
+| 压缩报告 | `POST /conversations/{id}/compress`、`GET /conversations/{id}/compression-reports` |
 | 压缩实验 | `POST /memory-experiments/run` |
 
 SSE 先发送 `started`，用 `step` 更新各阶段（`route` 标识为 `chat` 或 `knowledge`），用 `delta` 发送正文，最后用 `done` 返回保存后的消息和记忆状态。如果生成或保存失败，返回 `error`。

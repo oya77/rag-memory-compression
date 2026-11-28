@@ -124,9 +124,11 @@ export const api = {
   removeDocument: (id) => request(`/documents/${id}`, { method: 'DELETE' }),
   listConversations: (kb) => request(conversations_path(kb)),
   listAllConversations: () => request('/conversations?include_knowledge=true'),
-  createConversation: (kb, payload = {}) => request(conversations_path(kb), json('POST', payload)),
+  createConversation: (payload) => request('/conversations', json('POST', payload)),
   getConversation: (id) => request(`/conversations/${id}`),
   updateConversation: (id, payload) => request(`/conversations/${id}`, json('PATCH', payload)),
+  compressConversation: (id, params) => request(`/conversations/${id}/compress`, json('POST', { params })),
+  listCompressionReports: (id) => request(`/conversations/${id}/compression-reports`),
   runExperiment: (payload, signal) => request('/memory-experiments/run', { ...json('POST', payload), signal }),
   ask,
 }

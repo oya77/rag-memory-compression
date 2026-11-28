@@ -31,9 +31,16 @@ greeting_pattern = re.compile(
     re.IGNORECASE,
 )
 source_pattern = re.compile(
-    r"(?:根据|依据|按照|参考|查阅|查询|检索)(?:本|当前|这个|这份|这些|我上传的|已上传的|上传的|库内的)?"
+    r"(?:根据|依据|按照|参考|查阅|查询|检索|查(?:一下)?|查看)"
+    r"(?:本|当前|所选(?:的)?|这个|这份|这些|我上传的|已上传的|上传的|库内的)?"
     r"(?:知识库|文档|资料|文件)|(?:本|当前|这个)知识库(?:中|里|的)"
 )
+followup_pattern = re.compile(
+    r"^(?:那|还有|那么|刚才|上一轮|上面|其中|这个|这项)"
+    r".*?(?:多少|多久|哪些|哪几|哪一|哪条|什么|为什么|是否|是不是|有没有|怎么|如何|吗[？?。]?$)"
+)
+writing_pattern = re.compile(r"帮我写|请写|写一(?:篇|封|段|首)|创作|润色|改写|翻译")
+cited_pattern = re.compile(r"\[[1-9]\d?\](?!\()")
 
 
 def _elapsed(started: float) -> float:
@@ -62,40 +69,66 @@ def _usage(input_tokens: int | None = 0, output_tokens: int | None = 0) -> dict:
     }
 
 
+def _document_intent(question: str, history: list[dict[str, str]]) -> str | None:
+    if source_pattern.search(question):
+        return "explicit_evidence_request"
+    if followup_pattern.search(question) and not writing_pattern.search(question):
+        previous = next((message["content"] for message in reversed(history) if message["role"] == "assistant"), "")
+        if cited_pattern.search(previous):
+            return "cited_followup"
+    return None
+
+
+def _source_labels(sources: list[knowledge.SearchSource]) -> list[dict]:
+    return [{"id": source.id, "name": source.name} for source in sources]
+
+
 async def _route(
-    question: str, history: list[dict[str, str]], *, rewrite: bool, library_name: str, has_documents: bool,
+    question: str, history: list[dict[str, str]], *, rewrite: bool, sources: list[knowledge.SearchSource],
 ) -> tuple[str, dict, dict]:
     started = perf_counter()
     query, usage = question, _usage()
-    trace = {"route": "chat", "status": "done", "model": None}
+    trace = {
+        "route": "chat", "status": "done", "model": None,
+        "knowledge_base_ids": [source.id for source in sources], "knowledge_bases": _source_labels(sources),
+    }
+    fallback = _document_intent(question, history)
     if greeting_pattern.fullmatch(question):
         trace["reason"] = "greeting"
-    elif not has_documents:
-        if source_pattern.search(question):
+    elif not any(source.version_ids for source in sources):
+        if fallback:
             trace["route"] = "knowledge"
         trace["reason"] = "no_documents"
     else:
-        trace.update(route="knowledge", model=config.auxiliary_model())
-        current = encode_json({"question": question, "knowledge_base": library_name, "rewrite": rewrite and bool(history)})
+        trace["model"] = config.auxiliary_model()
+        current = encode_json({
+            "question": question, "knowledge_bases": _source_labels(sources), "rewrite": rewrite and bool(history),
+        })
+        decision = None
         try:
             result = await model.complete(_messages(route_prompt, history, current), purpose="route")
         except BusinessError as exc:
             usage = _usage(None, None)
-            trace.update(status="fallback", warning=f"对话分流暂时不可用，使用原问题检索。{exc.detail}")
+            warning = f"对话分流暂时不可用。{exc.detail}"
         else:
             usage = _usage(result.input_tokens, result.output_tokens)
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", result.text.strip(), flags=re.IGNORECASE)
             try:
                 decision = json.loads(raw)
             except ValueError:
-                decision = None
-            if isinstance(decision, dict) and decision.get("route") in ("chat", "knowledge"):
-                trace["route"] = decision["route"]
-                rewritten = decision.get("query")
-                if trace["route"] == "knowledge" and rewrite and history and isinstance(rewritten, str):
-                    query = rewritten.strip() or question
-            else:
-                trace.update(status="fallback", warning="对话分流结果无法识别，使用原问题检索。")
+                pass
+            warning = "对话分流结果无法识别。"
+        if isinstance(decision, dict) and decision.get("route") in ("chat", "knowledge"):
+            trace.update(route=decision["route"], reason="model_decision")
+            rewritten = decision.get("query")
+            if trace["route"] == "knowledge" and rewrite and history and isinstance(rewritten, str):
+                query = rewritten.strip() or question
+        else:
+            trace.update(
+                route="knowledge" if fallback else "chat", status="fallback",
+                reason=fallback or "no_evidence_intent",
+                warning=warning + ("使用原问题检索。" if fallback else "继续对话。"),
+            )
     trace["elapsed_ms"] = _elapsed(started)
     return query, trace, usage
 
@@ -105,6 +138,8 @@ def _citation(chunk: dict, number: int) -> dict:
         "number": number,
         "document_id": chunk["document_id"],
         "version_id": chunk["version_id"],
+        "knowledge_base_id": chunk["knowledge_base_id"],
+        "knowledge_base_name": chunk["knowledge_base_name"],
         "file_name": chunk["filename"],
         "text": chunk["text"],
         "page": chunk.get("page"),
@@ -113,17 +148,22 @@ def _citation(chunk: dict, number: int) -> dict:
     }
 
 
-async def _retrieve(kb_id: int, version_ids: list[int], query: str, top_k: int) -> dict:
+async def _retrieve(db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k: int) -> dict:
     started = perf_counter()
-    chunks = await knowledge.retrieve_chunks(kb_id, version_ids, query, top_k) if version_ids else []
+    sources, chunks, embedded = await knowledge.retrieve_scoped_chunks(db, kb_ids, query, top_k)
+    version_ids = [version_id for source in sources for version_id in source.version_ids]
     return {
         "status": "done" if version_ids else "skipped",
         "elapsed_ms": _elapsed(started),
         "top_k": top_k,
         "query": query,
-        "version_ids": list(version_ids),
-        "model": model.embedding_model() if version_ids else None,
-        "embedding_input_tokens_estimate": model.token_count(query) if version_ids else 0,
+        "version_ids": version_ids,
+        "knowledge_base_ids": [source.id for source in sources],
+        "knowledge_bases": [
+            {"id": source.id, "name": source.name, "version_ids": list(source.version_ids)} for source in sources
+        ],
+        "model": model.embedding_model() if embedded else None,
+        "embedding_input_tokens_estimate": model.token_count(query) if embedded else 0,
         "chunks": [
             {
                 **_citation(chunk, number), "score": chunk.get("score"),
@@ -248,21 +288,19 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
         })
 
         yield _step("route", "running")
-        kb_id = context.knowledge_base_id
-        version_ids = []
         if context.scope == "conversation":
             route_started = perf_counter()
             query, route_tokens = question, _usage()
-            trace["route"] = {"route": "chat", "status": "done", "model": None,
-                              "reason": "ordinary_conversation", "elapsed_ms": _elapsed(route_started)}
+            trace["route"] = {
+                "route": "chat", "status": "done", "model": None, "reason": "ordinary_conversation",
+                "knowledge_base_ids": [], "knowledge_bases": [], "elapsed_ms": _elapsed(route_started),
+            }
         else:
+            kb_ids = context.knowledge_base_ids or (context.knowledge_base_id,)
             async with db.begin():
-                kb = await knowledge.get_knowledge_base(db, kb_id)
-                library_name = kb.name
-                version_ids = await knowledge.get_search_scope(db, kb_id)
+                sources = await knowledge.get_search_sources(db, kb_ids)
             query, trace["route"], route_tokens = await _route(
-                question, prepared.messages, rewrite=params.rewrite, library_name=library_name,
-                has_documents=bool(version_ids),
+                question, prepared.messages, rewrite=params.rewrite, sources=sources,
             )
         yield _step("route", trace["route"]["status"], trace["route"])
 
@@ -275,11 +313,7 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             }
             yield _step("rewrite", trace["rewrite"]["status"], trace["rewrite"])
             yield _step("retrieve", "running")
-            if version_ids:
-                # 分流调用期间可能有新版完成或文档移出，检索前重新读取有效版本。
-                async with db.begin():
-                    version_ids = await knowledge.get_search_scope(db, kb_id)
-            trace["retrieve"] = await _retrieve(kb_id, version_ids, query, params.top_k)
+            trace["retrieve"] = await _retrieve(db, kb_ids, query, params.top_k)
             chunks = trace["retrieve"]["chunks"]
             yield _step("retrieve", trace["retrieve"]["status"], trace["retrieve"])
 
@@ -308,7 +342,7 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             if not answer.strip():
                 raise BusinessError(502, "模型未返回有效回答，请重试")
         else:
-            answer = "当前知识库没有检索到能回答这个问题的资料。需要包含相关信息的文档才能确认。"
+            answer = "我在所选知识库里没找到能回答这个问题的资料。"
             first_delta_ms = _elapsed(started)
             yield _event("delta", {"text": answer})
 

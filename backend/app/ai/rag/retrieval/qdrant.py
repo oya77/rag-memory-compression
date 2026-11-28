@@ -1,5 +1,6 @@
 """管理文档切片向量，按知识库和有效版本检索。"""
 
+from collections.abc import Mapping, Sequence
 from uuid import NAMESPACE_URL, uuid5
 
 from qdrant_client import AsyncQdrantClient, models
@@ -89,19 +90,48 @@ async def search_chunks(
     kb_id: int, version_ids: list[int], vector: list[float], top_k: int,
 ) -> list[dict]:
     """只召回指定知识库的有效版本，返回切片元数据和相似度。"""
-    if not version_ids:
+    return await search_scoped_chunks({kb_id: version_ids}, vector, top_k)
+
+
+async def search_scoped_chunks(
+    scope: Mapping[int, Sequence[int]], vector: list[float], top_k: int,
+) -> list[dict]:
+    """对同一查询向量全局排序，相同原文只保留排名最高的出处。"""
+    allowed = {kb_id: set(versions) for kb_id, versions in scope.items() if versions}
+    if not allowed or top_k <= 0:
         return []
+    filters = [_version_filter(kb_id, sorted(versions)) for kb_id, versions in allowed.items()]
+    query_filter = filters[0] if len(filters) == 1 else models.Filter(should=filters)
     client = _get_client()
+    chunks = []
+    seen = set()
+    offset = 0
     try:
         if not await client.collection_exists(_collection):
             return []
-        result = await client.query_points(
-            _collection, query=vector, query_filter=_version_filter(kb_id, version_ids),
-            limit=top_k, with_payload=True, with_vectors=False,
-        )
+        while len(chunks) < top_k:
+            result = await client.query_points(
+                _collection, query=vector, query_filter=query_filter, limit=top_k, offset=offset,
+                with_payload=True, with_vectors=False,
+            )
+            for point in result.points:
+                payload = point.payload or {}
+                kb_id, version_id = payload.get("kb_id"), payload.get("version_id")
+                if type(kb_id) is not int or type(version_id) is not int or version_id not in allowed.get(kb_id, ()):
+                    continue
+                text = payload.get("text")
+                if not isinstance(text, str) or not (key := text.strip()) or key in seen:
+                    continue
+                seen.add(key)
+                chunks.append({**payload, "score": point.score})
+                if len(chunks) == top_k:
+                    break
+            if len(result.points) < top_k:
+                break
+            offset += len(result.points)
     except ApiException as exc:
         raise BusinessError(502, "Qdrant 向量检索失败") from exc
-    return [{**(point.payload or {}), "score": point.score} for point in result.points]
+    return chunks
 
 
 async def remove_version(kb_id: int, version_id: int) -> None:

@@ -48,7 +48,11 @@ class CitationRepair:
 
 def answer_input(question: str, query: str, chunks: list[dict]) -> str:
     evidence = [
-        {key: chunk[key] for key in ("number", "file_name", "text", "page", "section")}
+        {
+            key: chunk[key]
+            for key in ("number", "knowledge_base_name", "file_name", "text", "page", "section")
+            if key in chunk
+        }
         for chunk in chunks
     ]
     return encode_json({"question": question, "search_query": query, "evidence": evidence})

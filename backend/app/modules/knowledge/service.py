@@ -1,7 +1,7 @@
 """知识库规则、索引任务和问答可用的检索范围。"""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import PureWindowsPath
 
@@ -39,6 +39,13 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 ordinary_base_id = 0
 _ordinary_marker = "githubpro:internal:ordinary-conversations:v1"
 logger = get_logger("knowledge")
+
+
+@dataclass(frozen=True)
+class SearchSource:
+    id: int
+    name: str
+    version_ids: tuple[int, ...]
 
 
 def is_ordinary_base(row: KnowledgeBase) -> bool:
@@ -269,6 +276,46 @@ async def retrieve_chunks(kb_id: int, version_ids: Sequence[int], query: str, to
         return []
     vector, = await model.embed([query])
     return await qdrant.search_chunks(kb_id, list(version_ids), vector, top_k)
+
+
+async def get_search_sources(db: AsyncSession, kb_ids: tuple[int, ...]) -> list[SearchSource]:
+    """读取选中且可见的知识库，以及各库当前有效的文档版本。"""
+    if not kb_ids:
+        return []
+    selected: dict[int, tuple[str, list[int]]] = {}
+    for base, version_id in await KnowledgeRepository(db).search_rows(kb_ids):
+        if is_ordinary_base(base):
+            continue
+        _, versions = selected.setdefault(base.id, (base.name, []))
+        if version_id is not None:
+            versions.append(version_id)
+    sources = []
+    for kb_id in dict.fromkeys(kb_ids):
+        if kb_id in selected:
+            name, versions = selected[kb_id]
+            sources.append(SearchSource(kb_id, name, tuple(versions)))
+    return sources
+
+
+async def retrieve_scoped_chunks(
+    db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k: int,
+) -> tuple[list[SearchSource], list[dict], bool]:
+    """刷新文档范围，计算一次查询向量，并记录实际用于检索的版本。"""
+    async with db.begin():
+        sources = await get_search_sources(db, kb_ids)
+    if not any(source.version_ids for source in sources) or top_k <= 0:
+        return sources, [], False
+    vector, = await model.embed([query])
+    # 嵌入模型响应前，资料可能已经归档、被移出或切换了版本。
+    async with db.begin():
+        sources = await get_search_sources(db, kb_ids)
+    scope = {source.id: source.version_ids for source in sources if source.version_ids}
+    names = {source.id: source.name for source in sources}
+    chunks = await qdrant.search_scoped_chunks(scope, vector, top_k)
+    return sources, [
+        {**chunk, "knowledge_base_id": chunk["kb_id"], "knowledge_base_name": names[chunk["kb_id"]]}
+        for chunk in chunks
+    ], True
 
 
 async def citation_statuses(db: AsyncSession, citations: Sequence[Mapping[str, object]]) -> list[dict]:

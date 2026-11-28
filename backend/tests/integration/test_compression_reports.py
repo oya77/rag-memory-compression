@@ -1,0 +1,128 @@
+"""验证独立压缩、自动报告与累计用量。"""
+
+import json
+
+from fastapi.testclient import TestClient
+from qdrant_client import AsyncQdrantClient
+
+from app.ai.llm.providers import dashscope as model
+from app.ai.rag.retrieval import qdrant
+from app.main import create_app
+from app.modules.conversation.usage import sum_usage
+
+root = "/api/v1/conversations"
+params = {"trigger_tokens": 200, "target_tokens": 100, "keep_turns": 1}
+
+
+def _data(response, status=200):
+    assert response.status_code == status, response.text
+    return response.json()["data"]
+
+
+def _provider(monkeypatch, source, *, invalid=False):
+    monkeypatch.setattr(qdrant, "_client", AsyncQdrantClient(location=":memory:"))
+    monkeypatch.setattr(model, "token_count", len)
+    monkeypatch.setattr(model, "token_tail", lambda text, size: text[-size:] if size > 0 else "")
+
+    async def stream(_):
+        yield model.ModelDelta("收到。")
+        yield model.ModelDelta("", 20, 4)
+
+    async def complete(_, *, purpose):
+        assert purpose == "summary"
+        return model.ModelResult(
+            "摘要无效" if invalid else json.dumps({"items": [
+                {"text": "蓝杉预算 180 元", "source_message_ids": source},
+            ]}, ensure_ascii=False), 9, 3,
+        )
+
+    monkeypatch.setattr(model, "stream", stream)
+    monkeypatch.setattr(model, "complete", complete)
+
+
+def _ask(client, url, question):
+    response = client.post(f"{url}/ask", json={"question": question, "params": params})
+    assert response.status_code == 200, response.text
+    for event in response.text.split("\n\n"):
+        if event.startswith("event: done\n"):
+            return json.loads(event.split("data: ", 1)[1])
+    raise AssertionError(response.text)
+
+
+def test_manual_compression_persists_real_snapshot_without_adding_messages(monkeypatch):
+    sources = []
+    _provider(monkeypatch, sources)
+    with TestClient(create_app()) as client:
+        created = _data(client.post(root, json={}), 201)
+        url = f"{root}/{created['id']}"
+        first = _ask(client, url, "蓝杉预算 180 元。" + "甲" * 140)
+        sources.append(first["user_message"]["id"])
+        assert first["token_usage"]["total_tokens"] == 24
+        compressed = _data(client.post(f"{url}/compress", json={"params": params}))
+        report = compressed["report"]
+        assert report["source"] == "manual" and report["status"] == "compressed"
+        assert params["target_tokens"] < report["before_tokens"] < params["trigger_tokens"]
+        assert report["after_tokens"] < params["target_tokens"]
+        assert report["usage"]["total_tokens"] == 12
+        assert report["comparison"]["before"]["message_ids"][0] == sources[0]
+        assert report["comparison"]["after"]["summary_items"][0]["source_message_ids"] == sources
+        details = _data(client.get(url))
+        assert len(details["messages"]) == 2
+        assert details["memory"]["summary"] == compressed["memory"]["summary"]
+        assert details["token_usage"] == compressed["token_usage"] == {
+            "input_tokens": 29, "output_tokens": 7, "total_tokens": 36, "unknown_runs": 0,
+        }
+
+        skipped = _data(client.post(f"{url}/compress", json={"params": params}))["report"]
+        assert skipped["status"] == "skipped" and skipped["saved_tokens"] == 0
+        assert skipped["usage"]["total_tokens"] == 0
+        items = _data(client.get(f"{url}/compression-reports"))
+        assert {item["id"]: item for item in items} == {report["id"]: report, skipped["id"]: skipped}
+        _data(client.patch(url, json={"archived": True}))
+        assert len(_data(client.get(f"{url}/compression-reports"))) == 2
+        assert client.post(f"{url}/compress", json={"params": params}).status_code == 409
+
+
+def test_automatic_report_reuses_saved_answer_and_does_not_double_count(monkeypatch):
+    sources = []
+    _provider(monkeypatch, sources)
+    with TestClient(create_app()) as client:
+        session = _data(client.post(root, json={}), 201)
+        url = f"{root}/{session['id']}"
+        first = _ask(client, url, "蓝杉预算 180 元。" + "甲" * 220)
+        sources.append(first["user_message"]["id"])
+        second = _ask(client, url, "预算是多少？")
+        reports = _data(client.get(f"{url}/compression-reports"))
+        assert len(reports) == 1
+        report = reports[0]
+        assert report["source"] == "automatic" and report["status"] == "compressed"
+        assert report["message_id"] == second["message"]["id"]
+        assert report["comparison"] == second["message"]["run"]["trace"]["context"]["comparison"]
+        assert second["token_usage"]["total_tokens"] == 60
+        assert _data(client.get(url))["token_usage"] == second["token_usage"]
+
+
+def test_failed_manual_report_keeps_history_and_counts_retry_cost(monkeypatch):
+    _provider(monkeypatch, [], invalid=True)
+    with TestClient(create_app()) as client:
+        session = _data(client.post(root, json={}), 201)
+        url = f"{root}/{session['id']}"
+        _ask(client, url, "甲" * 140)
+        before = _data(client.get(url))
+        result = _data(client.post(f"{url}/compress", json={"params": params}))
+        report = result["report"]
+        assert report["status"] == "fallback" and report["saved_tokens"] == 0
+        assert report["usage"]["total_tokens"] == 24
+        after = _data(client.get(url))
+        assert after["messages"] == before["messages"] and after["memory"] == before["memory"]
+        assert result["token_usage"]["total_tokens"] == 48
+
+
+def test_usage_retains_known_stage_counts_from_incomplete_turn():
+    result = sum_usage([
+        {"input_tokens": None, "output_tokens": 5, "total_tokens": None,
+         "summary": {"input_tokens": 11, "output_tokens": 1},
+         "route": {"input_tokens": 4, "output_tokens": 1}, "answer": {"input_tokens": None}},
+        {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+    ])
+    assert result == {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25, "unknown_runs": 1}

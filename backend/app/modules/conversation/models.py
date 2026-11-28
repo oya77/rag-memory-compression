@@ -15,6 +15,7 @@ class Conversation(BaseRecord):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     knowledge_base_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id"))
+    knowledge_base_ids: Mapped[list[int] | None] = mapped_column(JSON(none_as_null=True))
     title: Mapped[str] = mapped_column(String(120))
     archived: Mapped[bool] = mapped_column(Boolean, default=False)
     auto_title: Mapped[bool] = mapped_column(Boolean, default=True)

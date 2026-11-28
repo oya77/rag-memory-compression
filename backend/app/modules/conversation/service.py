@@ -5,8 +5,9 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.ai.memory.short_term.history import HistoryMessage, MemoryState, count_history
 from app.core.database.mixins import beijing
@@ -15,6 +16,7 @@ from app.core.database.transaction import transactional
 from app.core.exceptions.errors import BusinessError
 from app.modules.conversation.models import Conversation, ConversationMemory, Message, QaRun
 from app.modules.conversation.schemas import ConversationCreate, ConversationUpdate
+from app.modules.conversation.usage import conversation_usage, sum_usage
 from app.modules.knowledge import service as knowledge
 from app.modules.knowledge.models import KnowledgeBase
 
@@ -30,6 +32,7 @@ class AskContext:
     memory: MemoryState
     compression_method: str = "rolling"
     scope: Literal["conversation", "knowledge"] = "knowledge"
+    knowledge_base_ids: tuple[int, ...] = ()
 
 
 @asynccontextmanager
@@ -49,9 +52,14 @@ def _time(value: datetime) -> datetime:
     return value.replace(tzinfo=beijing) if value.tzinfo is None else value
 
 
+def _attached_libraries(row: Conversation) -> tuple[int, ...]:
+    return tuple(row.knowledge_base_ids or [row.knowledge_base_id])
+
+
 def _conversation_view(row: Conversation, *, ordinary: bool = False) -> dict:
     return {
         "id": row.id, "knowledge_base_id": None if ordinary else row.knowledge_base_id, "title": row.title,
+        "knowledge_base_ids": [] if ordinary else list(_attached_libraries(row)),
         "scope": "conversation" if ordinary else "knowledge",
         "archived": row.archived, "created_at": _time(row.created_at), "updated_at": _time(row.updated_at),
         "compression_method": row.compression_method,
@@ -76,10 +84,48 @@ async def _get_conversation(db: AsyncSession, conversation_id: int) -> Conversat
     return row
 
 
-async def _open_base(db: AsyncSession, kb_id: int) -> None:
-    kb = await knowledge.get_knowledge_base(db, kb_id)
-    if kb.archived:
+async def _get_libraries(db: AsyncSession, ids: tuple[int, ...], *, lock: bool = False) -> dict[int, KnowledgeBase]:
+    rows = {}
+    for start in range(0, len(ids), 500):
+        available = (KnowledgeBase.id.in_(ids[start:start + 500]), KnowledgeBase.is_deleted.is_(False))
+        if lock:
+            # SQLite 没有行级锁，借用短写入使库归档和会话创建串行。
+            query = (update(KnowledgeBase).where(*available).values(updated_at=KnowledgeBase.updated_at)
+                     .returning(KnowledgeBase))
+        else:
+            query = select(KnowledgeBase).where(*available)
+        rows.update((row.id, row) for row in await db.scalars(query))
+    return rows
+
+
+async def _validate_libraries(db: AsyncSession, ids: tuple[int, ...]) -> None:
+    rows = await _get_libraries(db, ids, lock=True)
+    for kb_id in ids:
+        row = rows.get(kb_id)
+        if row is None or knowledge.is_ordinary_base(row):
+            raise BusinessError(404, "知识库不存在")
+        if row.archived:
+            raise BusinessError(409, "知识库已归档，请恢复后继续操作")
+
+
+async def open_conversation_scope(
+    db: AsyncSession, row: Conversation,
+) -> tuple[Literal["conversation", "knowledge"], tuple[int, ...]]:
+    """返回可问答的会话范围，排除已归档或移出的资料库。"""
+    ids = _attached_libraries(row)
+    rows = await _get_libraries(db, ids)
+    primary = rows.get(row.knowledge_base_id)
+    if primary is not None and knowledge.is_ordinary_base(primary):
+        if primary.archived:
+            raise BusinessError(409, "普通会话空间不可用")
+        return "conversation", ()
+    visible = [kb_id for kb_id in ids if kb_id in rows and not knowledge.is_ordinary_base(rows[kb_id])]
+    if not visible:
+        raise BusinessError(404, "知识库不存在")
+    active = tuple(kb_id for kb_id in visible if not rows[kb_id].archived)
+    if not active:
         raise BusinessError(409, "知识库已归档，请恢复后继续操作")
+    return "knowledge", active
 
 
 async def _get_memory(db: AsyncSession, conversation_id: int) -> ConversationMemory | None:
@@ -109,8 +155,14 @@ def _conversation_list_query(db: AsyncSession, archived: bool | None):
     return query.order_by(Conversation.activity_at.desc(), Conversation.id.desc())
 
 
+def _selects_library(kb_id):
+    selected = func.json_each(Conversation.knowledge_base_ids).table_valued("value")
+    return or_(Conversation.knowledge_base_id == kb_id, select(1).where(selected.c.value == kb_id).exists())
+
+
 async def _list_conversations(db: AsyncSession, kb_id: int, archived: bool | None, *, ordinary: bool = False) -> list[dict]:
-    query = _conversation_list_query(db, archived).where(Conversation.knowledge_base_id == kb_id)
+    scope = Conversation.knowledge_base_id == kb_id if ordinary else _selects_library(kb_id)
+    query = _conversation_list_query(db, archived).where(scope)
     rows = await db.scalars(query)
     return [_conversation_view(row, ordinary=ordinary) for row in rows]
 
@@ -128,9 +180,13 @@ async def list_ordinary_conversations(db: AsyncSession, archived: bool | None = 
 
 async def list_visible_conversations(db: AsyncSession, archived: bool | None = None) -> list[dict]:
     # 与归属在同一查询中读取，首次创建普通会话时也能按标记正确识别。
+    other = aliased(KnowledgeBase)
+    visible_member = (select(1).select_from(other)
+                      .where(other.is_deleted.is_(False), _selects_library(other.id))
+                      .correlate(Conversation).exists())
     query = (_conversation_list_query(db, archived)
              .join(KnowledgeBase, Conversation.knowledge_base_id == KnowledgeBase.id)
-             .where(KnowledgeBase.is_deleted.is_(False))
+             .where(or_(KnowledgeBase.is_deleted.is_(False), visible_member))
              .add_columns(KnowledgeBase))
     rows = await db.execute(query)
     return [_conversation_view(row, ordinary=knowledge.is_ordinary_base(base)) for row, base in rows]
@@ -139,20 +195,26 @@ async def list_visible_conversations(db: AsyncSession, archived: bool | None = N
 async def _create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate, *, ordinary: bool = False) -> dict:
     row = await RecordRepository(db, Conversation).add(Conversation(
         knowledge_base_id=kb_id, title=payload.title or "新会话", auto_title=payload.title is None,
-        compression_method=payload.compression_method,
+        knowledge_base_ids=payload.knowledge_base_ids, compression_method=payload.compression_method,
     ))
     db.add(ConversationMemory(conversation_id=row.id))
-    return {**_conversation_view(row, ordinary=ordinary), "messages": [], "memory": _memory_view(asdict(MemoryState()))}
+    return {**_conversation_view(row, ordinary=ordinary), "messages": [], "memory": _memory_view(asdict(MemoryState())),
+            "token_usage": sum_usage(())}
 
 
 @transactional(channel="qa")
 async def create_conversation(db: AsyncSession, kb_id: int, payload: ConversationCreate) -> dict:
-    await _open_base(db, kb_id)
+    if payload.knowledge_base_ids is not None and payload.knowledge_base_ids != [kb_id]:
+        raise BusinessError(422, "知识库入口只支持绑定当前知识库")
+    await _validate_libraries(db, (kb_id,))
     return await _create_conversation(db, kb_id, payload)
 
 
 @transactional(channel="qa")
 async def create_ordinary_conversation(db: AsyncSession, payload: ConversationCreate) -> dict:
+    if ids := payload.knowledge_base_ids:
+        await _validate_libraries(db, tuple(ids))
+        return await _create_conversation(db, ids[0], payload)
     kb_id = await knowledge.ensure_ordinary_base(db)
     return await _create_conversation(db, kb_id, payload, ordinary=True)
 
@@ -177,32 +239,42 @@ async def get_conversation(db: AsyncSession, conversation_id: int) -> dict:
         offset = end
     ordinary = row.knowledge_base_id == knowledge.ordinary_base_id and await knowledge.has_ordinary_base(db)
     return {**_conversation_view(row, ordinary=ordinary), "messages": views,
-            "memory": _memory_view(asdict(_memory_state(memory)))}
+            "memory": _memory_view(asdict(_memory_state(memory))),
+            "token_usage": await conversation_usage(db, conversation_id, answers=(run.tokens for _, run in messages if run))}
 
 
 @transactional(channel="qa")
 async def update_conversation(db: AsyncSession, conversation_id: int, payload: ConversationUpdate) -> dict:
-    changes = {}
-    if payload.title is not None:
-        changes.update(title=payload.title, auto_title=False)
-    if payload.archived is not None:
-        changes.update(
-            archived=payload.archived,
-            revision=case(
-                (Conversation.archived != payload.archived, Conversation.revision + 1),
-                else_=Conversation.revision,
-            ),
-        )
-    result = await db.execute(
+    # 在读旧方法和重建原话之前取得写事务，避免并发更新覆盖内存状态。
+    row = await db.scalar(
         update(Conversation)
         .where(Conversation.id == conversation_id, Conversation.is_deleted.is_(False))
-        .values(**changes)
-        .returning(Conversation.knowledge_base_id)
+        .values(updated_at=Conversation.updated_at)
+        .returning(Conversation)
     )
-    kb_id = result.scalar_one_or_none()
-    if kb_id is None:
+    if row is None:
         raise BusinessError(404, "会话不存在")
-    await knowledge.open_conversation_base(db, kb_id)
+    await open_conversation_scope(db, row)
+
+    switched = payload.compression_method is not None and row.compression_method != payload.compression_method
+    if switched and conversation_id in active_asks:
+        raise BusinessError(409, "会话正在回答或压缩，请稍后切换压缩方式")
+    if switched or (payload.archived is not None and row.archived != payload.archived):
+        row.revision += 1
+    if payload.title is not None:
+        row.title = payload.title
+        row.auto_title = False
+    if payload.archived is not None:
+        row.archived = payload.archived
+    if payload.title is not None or payload.archived is not None:
+        row.updated_at = datetime.now(beijing)
+    if switched:
+        row.compression_method = payload.compression_method
+        saved = await _get_memory(db, conversation_id)
+        original = await _read_history(db, conversation_id)
+        reset = MemoryState(compressions=saved.compressions if saved else 0, history_tokens=count_history(original, ""))
+        _set_memory(db, conversation_id, saved, asdict(reset))
+    await db.flush()
     return await get_conversation(db, conversation_id)
 
 
@@ -229,14 +301,13 @@ async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mod
         row = await _get_conversation(db, conversation_id)
         if row.archived:
             raise BusinessError(409, "会话已归档，请恢复后继续提问")
-        ordinary = await knowledge.open_conversation_base(db, row.knowledge_base_id)
+        scope, ids = await open_conversation_scope(db, row)
         state = _memory_state(await _get_memory(db, row.id))
         method = history_mode or row.compression_method
         if method in {"full", "recent"}:
             state = MemoryState()
         messages = await _read_history(db, row.id, state.covered_message_id)
-        return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method,
-                          "conversation" if ordinary else "knowledge")
+        return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method, scope, ids)
 
 
 async def _validate_sources(db: AsyncSession, context: AskContext, memory: MemoryState) -> None:
@@ -258,6 +329,14 @@ async def _validate_sources(db: AsyncSession, context: AskContext, memory: Memor
             raise BusinessError(409, "压缩出处已变化，请重试本轮问答")
 
 
+def _set_memory(db: AsyncSession, conversation_id: int, saved: ConversationMemory | None, state: dict) -> None:
+    if saved is None:
+        db.add(ConversationMemory(conversation_id=conversation_id, **state))
+    else:
+        for name, value in state.items():
+            setattr(saved, name, value)
+
+
 @transactional(channel="qa")
 async def save_answer(
     db: AsyncSession,
@@ -277,7 +356,7 @@ async def save_answer(
     state = asdict(memory)
     state["history_tokens"] = count_history(recent + added, memory.summary)
     first_title = " ".join(question.split())[:32]
-    result = await db.execute(
+    row = await db.scalar(
         update(Conversation)
         .where(
             Conversation.id == context.conversation_id,
@@ -291,10 +370,11 @@ async def save_answer(
             auto_title=False,
             activity_at=datetime.now(beijing),
         )
+        .returning(Conversation)
     )
-    if not result.rowcount:
+    if row is None:
         raise BusinessError(409, "会话在回答期间已更新，请重新提问")
-    await knowledge.open_conversation_base(db, context.knowledge_base_id)
+    await open_conversation_scope(db, row)
     await _validate_sources(db, context, memory)
 
     user_message = Message(conversation_id=context.conversation_id, role="user", content=question)
@@ -314,11 +394,7 @@ async def save_answer(
     db.add(run)
 
     saved_memory = await _get_memory(db, context.conversation_id)
-    if saved_memory is None:
-        db.add(ConversationMemory(conversation_id=context.conversation_id, **state))
-    else:
-        for name, value in state.items():
-            setattr(saved_memory, name, value)
+    _set_memory(db, context.conversation_id, saved_memory, state)
     await db.flush()
     current_citations = await knowledge.citation_statuses(db, citations) if citations else []
     return {
@@ -326,4 +402,5 @@ async def save_answer(
         "user_message": _message_view(user_message),
         "message": _message_view(message, run, citations=current_citations),
         "memory": _memory_view(state),
+        "token_usage": await conversation_usage(db, context.conversation_id),
     }

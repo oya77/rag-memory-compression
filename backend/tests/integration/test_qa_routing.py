@@ -1,5 +1,6 @@
 """通过问答接口验证聊天路由、检索路由及其持久化结果。"""
 
+import asyncio
 import json
 
 import pytest
@@ -9,8 +10,11 @@ from qdrant_client import AsyncQdrantClient
 from app.ai.llm.providers import dashscope as model
 from app.ai.rag.ingestion import parsing
 from app.ai.rag.retrieval import qdrant
+from app.core.database.session import get_session_factory
 from app.core.exceptions.errors import BusinessError
 from app.main import create_app
+from app.modules.knowledge import service as knowledge
+from app.modules.knowledge.schemas import KnowledgeBasePatch
 
 
 root = "/api/v1"
@@ -28,6 +32,8 @@ def workbench(monkeypatch):
         "decision": '{"route":"knowledge","query":"A 型电池保修多久？"}',
         "classification": [],
         "embedding": [],
+        "embedding_batches": [],
+        "vectors": {},
         "answers": [],
     }
 
@@ -41,12 +47,15 @@ def workbench(monkeypatch):
 
     async def embed(texts):
         state["embedding"].extend(texts)
-        return [[1.0, 0.0, 0.0] for _ in texts]
+        state["embedding_batches"].append(list(texts))
+        if before_embedding := state.get("before_embedding"):
+            await before_embedding(texts)
+        return [state["vectors"].get(text, [1.0, 0.0, 0.0]) for text in texts]
 
     async def stream(messages):
         state["answers"].append(messages)
         question = messages[-1]["content"]
-        yield model.ModelDelta(knowledge_answer if source in question else direct_answer)
+        yield model.ModelDelta(state.get("answer") or (knowledge_answer if source in question else direct_answer))
 
     monkeypatch.setattr(model, "complete", complete)
     monkeypatch.setattr(model, "embed", embed)
@@ -61,12 +70,20 @@ def workbench(monkeypatch):
         yield client, kb_id, response.json()["data"]["id"], state
 
 
-def _index_document(client, kb_id):
+def _index_document(client, kb_id, *, name="warranty.txt", text=source):
     url = f"{root}/knowledge-bases/{kb_id}/documents"
-    response = client.post(url, files={"files": ("warranty.txt", source.encode(), "text/plain")})
+    response = client.post(url, files={"files": (name, text.encode(), "text/plain")})
     assert response.status_code == 201, response.text
     items = client.get(url).json()["data"]
-    assert items[0]["status"] == "ready", items[0]
+    item = next(item for item in items if item["filename"] == name)
+    assert item["status"] == "ready", item
+    return item
+
+
+def _create_library(client, name):
+    response = client.post(f"{root}/knowledge-bases", json={"name": name})
+    assert response.status_code == 201, response.text
+    return response.json()["data"]["id"]
 
 
 def _ask(client, conversation_id, question, *, params=None):
@@ -179,9 +196,128 @@ def test_routing_failures_keep_using_knowledge(workbench, decision):
     client, kb_id, conversation_id, state = workbench
     _index_document(client, kb_id)
     state["decision"] = decision
-    question = "A 型电池的保修期有多长？"
+    question = "请查知识库，A 型电池的保修期有多长？"
     events = _ask(client, conversation_id, question)
     assert _step(events, "route")["status"] == "fallback"
     assert _step(events, "route")["route"] == "knowledge"
     assert state["embedding"] == [source, question]
     assert events[-1][1]["message"]["content"] == knowledge_answer
+
+
+def test_routing_failure_keeps_writing_out_of_retrieval_even_after_cited_answer(workbench):
+    client, kb_id, conversation_id, state = workbench
+    _index_document(client, kb_id)
+    first = _ask(client, conversation_id, "请查知识库中的电池保修。")
+    assert first[-1][1]["message"]["citations"]
+    state["decision"] = "invalid json"
+
+    events = _ask(client, conversation_id, "那帮我写一首关于电池的小诗吧。")
+
+    route = _step(events, "route")
+    assert route["status"] == "fallback"
+    assert route["route"] == "chat"
+    assert all(data.get("step") != "retrieve" for event, data in events if event == "step")
+    assert state["embedding"] == [source, "请查知识库中的电池保修。"]
+    assert events[-1][1]["message"]["citations"] == []
+
+
+def test_routing_failure_on_cited_factual_followup_uses_original_question(workbench):
+    client, kb_id, conversation_id, state = workbench
+    _index_document(client, kb_id)
+    _ask(client, conversation_id, "请查知识库中的电池保修。")
+    state["decision"] = BusinessError(502, "模型暂时不可用")
+    question = "那保修还有哪些条件？"
+
+    events = _ask(client, conversation_id, question)
+
+    assert _step(events, "route")["route"] == "knowledge"
+    assert _step(events, "route")["reason"] == "cited_followup"
+    assert _step(events, "retrieve")["query"] == question
+    assert state["embedding_batches"][-1] == [question]
+
+
+def test_multilibrary_retrieval_globally_ranks_only_selected_current_versions(workbench):
+    client, first, _, state = workbench
+    second = _create_library(client, "另一份保修资料")
+    outside = _create_library(client, "未选知识库")
+    second_source = "B 型电池的保修期为 24 个月。"
+    outside_source = "未选知识库的保修期为 48 个月。"
+    low_source = "保修只能通过客服登记。"
+    state["vectors"] = {
+        source: [0.8, 0.6, 0.0],
+        second_source: [0.96, 0.28, 0.0],
+        outside_source: [1.0, 0.0, 0.0],
+        low_source: [0.0, 1.0, 0.0],
+    }
+    first_doc = _index_document(client, first)
+    _index_document(client, first, name="other.txt", text=low_source)
+    second_doc = _index_document(client, second, name="warranty-b.txt", text=second_source)
+    _index_document(client, outside, name="outside.txt", text=outside_source)
+    response = client.post(f"{root}/conversations", json={"knowledge_base_ids": [first, second]})
+    assert response.status_code == 201, response.text
+    conversation_id = response.json()["data"]["id"]
+    question = "两份资料各自写的保修期是多少？"
+    state["answer"] = "B 型电池保修 24 个月。[1] A 型电池保修 12 个月。[2]"
+
+    events = _ask(client, conversation_id, question, params={"top_k": 2})
+    retrieve = _step(events, "retrieve")
+    assert _step(events, "route")["knowledge_base_ids"] == [first, second]
+    assert retrieve["knowledge_base_ids"] == [first, second]
+    assert [chunk["text"] for chunk in retrieve["chunks"]] == [second_source, source]
+    assert state["embedding_batches"][4:] == [[question]]
+    route_input = json.loads(state["classification"][-1][-1]["content"])
+    assert route_input["knowledge_bases"] == [
+        {"id": first, "name": "问答路由测试"}, {"id": second, "name": "另一份保修资料"},
+    ]
+    answer_input = json.loads(state["answers"][-1][-1]["content"])
+    assert [item["knowledge_base_name"] for item in answer_input["evidence"]] == ["另一份保修资料", "问答路由测试"]
+    saved = _saved_answer(client, conversation_id)
+    assert [(citation["knowledge_base_id"], citation["knowledge_base_name"], citation["version_id"])
+            for citation in saved["citations"]] == [
+        (second, "另一份保修资料", second_doc["current_version"]["id"]),
+        (first, "问答路由测试", first_doc["current_version"]["id"]),
+    ]
+    assert outside_source not in [item["text"] for item in answer_input["evidence"]]
+
+    followup_question = "再核对一下 A 型电池的保修期。"
+
+    async def archive_during_embedding(texts):
+        if texts == [followup_question]:
+            async with get_session_factory()() as db:
+                await knowledge.update_knowledge_base(db, second, KnowledgeBasePatch(archived=True))
+
+    state["before_embedding"] = archive_during_embedding
+    state["answer"] = knowledge_answer
+    followup = _ask(client, conversation_id, followup_question, params={"top_k": 1, "rewrite": False})
+    assert _step(followup, "route")["knowledge_base_ids"] == [first, second]
+    assert _step(followup, "retrieve")["knowledge_base_ids"] == [first]
+    assert [chunk["text"] for chunk in _step(followup, "retrieve")["chunks"]] == [source]
+
+    replacement = client.post(f"{root}/documents/{first_doc['id']}/replace", files={
+        "file": ("warranty.txt", "A 型电池的保修期更新为 18 个月。".encode(), "text/plain"),
+    })
+    assert replacement.status_code in (200, 201, 202), replacement.text
+    rows = client.get(f"{root}/conversations/{conversation_id}").json()["data"]["messages"]
+    assert [(citation["knowledge_base_id"], citation["status"]) for citation in rows[1]["citations"]] == [
+        (second, "current"), (first, "old"),
+    ]
+
+
+def test_scoped_qdrant_deduplicates_text_and_fills_the_global_limit(monkeypatch):
+    monkeypatch.setattr(qdrant, "_client", AsyncQdrantClient(location=":memory:"))
+
+    async def run():
+        try:
+            await qdrant.upsert_chunks(1, 11, [{"text": "共同保修条款"}], [[1.0, 0.0, 0.0]])
+            await qdrant.upsert_chunks(2, 22, [{"text": "共同保修条款"}, {"text": "第二库不同条款"}],
+                                       [[0.96, 0.28, 0.0], [0.8, 0.6, 0.0]])
+            await qdrant.upsert_chunks(2, 11, [{"text": "库号和版本错配"}], [[1.0, 0.0, 0.0]])
+            await qdrant.upsert_chunks(3, 22, [{"text": "无关知识库"}], [[1.0, 0.0, 0.0]])
+            return await qdrant.search_scoped_chunks({1: [11], 2: [22]}, [1.0, 0.0, 0.0], 2)
+        finally:
+            await qdrant.close_qdrant()
+
+    chunks = asyncio.run(run())
+    assert [(item["kb_id"], item["version_id"], item["text"]) for item in chunks] == [
+        (1, 11, "共同保修条款"), (2, 22, "第二库不同条款"),
+    ]

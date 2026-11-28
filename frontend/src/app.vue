@@ -3,12 +3,13 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import chat from './chat.vue'
 import experiment from './experiment.vue'
 import inspector from './inspector.vue'
-import { method_name } from './formats.js'
+import { knowledge_ids, method_name } from './formats.js'
 import { useWorkbench } from './use-workbench.js'
 
 const {
   libraries, sessions, selectedSession, sessionId, conversation, stream,
-  librariesById, sessionLibrary, libraryUnavailable, params, chatError, notice, loading, errors,
+  librariesById, libraryState, knowledgeState, params, chatError, notice, loading, errors,
+  reports, currentOperation, operationBusy, loadReports, changeMemory,
   loadLibraries, loadSessions, selectSession, loadConversation, createSession, updateSession, ask, saveParams,
 } = useWorkbench()
 
@@ -20,6 +21,7 @@ const wide = window.matchMedia('(min-width: 1030px)')
 const navOpen = ref(false)
 const archiveView = ref(false)
 const selectedTrace = ref(null)
+const traceBack = ref('memory')
 const selectedCitation = ref(null)
 const citationMessageId = ref(null)
 const citationBack = ref('')
@@ -28,20 +30,21 @@ const action = ref(null)
 const nameField = ref(null)
 const name = ref('')
 const method = ref('rolling')
-const chosenLibraryId = ref(null)
+const chosenLibraries = ref([])
 const actionBusy = ref(false)
 const actionError = ref('')
 
 const visibleSessions = computed(() => sessions.value.filter(item => Boolean(item.archived) === archiveView.value))
 const activeLibraries = computed(() => libraries.value.filter(item => !item.archived))
-const libraryIssue = computed(() => libraryUnavailable.value && !loading.libraries ? errors.libraries || '无法读取此会话的知识库。' : '')
+const libraryIssue = computed(() => knowledgeState.value === 'unavailable' && !loading.libraries ? errors.libraries || '无法读取此会话的知识库。' : '')
 const chatIssue = computed(() => (!conversation.value && errors.sessions) || chatError.value || libraryIssue.value)
 const chatRetryLabel = computed(() => {
   if (!conversation.value && errors.sessions) return '重试加载会话列表'
   if (libraryIssue.value && !chatError.value) return '重试加载知识库'
   return '刷新会话'
 })
-const allowStart = computed(() => sessionId.value == null && !loading.sessions && !errors.sessions)
+const readOnly = computed(() => Boolean(conversation.value?.archived) || knowledgeState.value !== 'active')
+const controlsBusy = computed(() => Boolean(stream.value) || operationBusy.value)
 const activeTrace = computed(() => {
   const messages = conversation.value?.messages ?? []
   const trace = selectedTrace.value
@@ -62,10 +65,13 @@ const activeCitation = computed(() => {
 })
 
 function sessionContext(item) {
-  if (item.knowledge_base_id == null) return '普通会话'
-  const library = librariesById.value.get(item.knowledge_base_id)
-  const label = library?.name || '知识库 ' + item.knowledge_base_id
-  return library?.archived ? label + ' · 已归档' : label
+  const ids = knowledge_ids(item)
+  if (!ids.length) return '普通会话'
+  return ids.map(id => {
+    const library = librariesById.value.get(id)
+    const label = library?.name || '知识库 ' + id
+    return library?.archived ? label + '（已归档）' : label
+  }).join('、')
 }
 
 function closePanel() {
@@ -85,6 +91,7 @@ function showView(next) {
 function showPanel(next) {
   if (next === 'memory') selectedTrace.value = null
   panel.value = next
+  if (next === 'reports') void loadReports()
 }
 
 function toggleMemory() {
@@ -123,13 +130,31 @@ watch([() => selectedSession.value?.id, () => selectedSession.value?.archived], 
   if (id != null) archiveView.value = Boolean(archived)
 })
 
-function openTrace(trace) {
+function openTrace(trace, back = 'memory') {
   selectedTrace.value = trace
+  traceBack.value = back
   panel.value = 'trace'
+}
+
+function openReportTrace(id) {
+  const messages = conversation.value?.messages ?? []
+  const index = messages.findIndex(item => item.id === id && item.run)
+  if (index === -1) return
+  const question = messages.slice(0, index).findLast(item => item.role === 'user')
+  openTrace({ message: messages[index], question: question?.content }, 'reports')
+}
+
+async function compressNow() {
+  const id = sessionId.value
+  const report = await changeMemory('compress')
+  if (!report || id !== sessionId.value) return
+  if (panel.value === 'memory') showPanel('reports')
+  else if (panel.value === 'reports') void loadReports()
 }
 
 function openRetrieval(trace) {
   selectedTrace.value = trace
+  traceBack.value = 'memory'
   panel.value = 'retrieval'
 }
 
@@ -164,7 +189,7 @@ async function openAction(kind, item = null) {
   action.value = { kind, item }
   name.value = item?.title || ''
   method.value = 'rolling'
-  chosenLibraryId.value = null
+  chosenLibraries.value = []
   actionError.value = ''
   dialog.value.showModal()
   await nextTick()
@@ -173,11 +198,7 @@ async function openAction(kind, item = null) {
 }
 
 const actionEdit = computed(() => action.value?.kind === 'sessionEdit')
-const actionReadonly = computed(() => {
-  const id = action.value?.item?.knowledge_base_id
-  const library = librariesById.value.get(id)
-  return id != null && (!library || library.archived)
-})
+const actionReadonly = computed(() => libraryState(action.value?.item) !== 'active')
 
 async function runAction(operation = 'save') {
   if (actionBusy.value || !action.value || actionReadonly.value) return
@@ -191,7 +212,7 @@ async function runAction(operation = 'save') {
   actionBusy.value = true
   try {
     if (kind === 'sessionCreate') {
-      const created = await createSession(value || null, method.value, chosenLibraryId.value)
+      const created = await createSession(value || null, method.value, chosenLibraries.value)
       if (!created) return
       showView('chat')
       navOpen.value = false
@@ -238,7 +259,7 @@ async function runAction(operation = 'save') {
               <i aria-hidden="true"></i>
               <span class="session-label">
                 <span class="session-title">{{ item.title || '新会话' }}</span>
-                <span :id="'session-context-' + item.id" class="session-context" :class="{ 'knowledge-context': item.knowledge_base_id != null }" :title="sessionContext(item)">{{ sessionContext(item) }}</span>
+                <span :id="'session-context-' + item.id" class="session-context" :class="{ 'knowledge-context': knowledge_ids(item).length }" :title="sessionContext(item)">{{ sessionContext(item) }}</span>
               </span>
             </button>
             <button class="button icon quiet session-more" type="button" :aria-label="'管理会话：' + (item.title || '新会话')" @click="openAction('sessionEdit', item)">···</button>
@@ -278,19 +299,19 @@ async function runAction(operation = 'save') {
         v-show="view === 'chat'"
         ref="chatview"
         :conversation="conversation"
-        :knowledge-base="sessionLibrary"
-        :library-unavailable="libraryUnavailable"
-        :allow-start="allowStart"
+        :knowledge-label="conversation ? sessionContext(conversation) : ''"
+        :knowledge-state="knowledgeState"
         :params="params"
         :stream="stream"
         :loading="(loading.sessions && !conversation) || loading.conversation"
         :error="chatIssue"
         :retry-label="chatRetryLabel"
-        :busy="Boolean(stream) || loading.firstMessage"
+        :busy="controlsBusy"
         :memory-open="panel === 'memory'"
         @ask="ask"
         @memory="toggleMemory"
         @params="panel = 'settings'"
+        @reports="showPanel('reports')"
         @trace="openTrace"
         @retrieval="openRetrieval"
         @citation="openCitation"
@@ -312,10 +333,19 @@ async function runAction(operation = 'save') {
       :stream="stream?.conversation_id === sessionId ? stream : null"
       :citation="activeCitation"
       :citation-back="citationBack"
+      :trace-back="traceBack"
+      :reports="reports"
+      :operation="currentOperation"
+      :controls-busy="controlsBusy"
+      :readonly="readOnly"
       :documents="[]"
       @close="closePanel"
       @panel="showPanel"
       @apply-params="saveParams"
+      @change-method="changeMemory('method', $event)"
+      @compress="compressNow"
+      @load-reports="loadReports()"
+      @report-trace="openReportTrace"
       @citation="openCitation"
       @jump="jump"
       @compared="compare_id = null"
@@ -341,13 +371,24 @@ async function runAction(operation = 'save') {
               <option value="mem0">Mem0</option>
             </select>
           </label>
-          <label class="form-field">
-            知识库（可选）
-            <select v-model="chosenLibraryId" :disabled="actionBusy">
-              <option :value="null">普通会话</option>
-              <option v-for="item in activeLibraries" :key="item.id" :value="item.id">{{ item.name }}</option>
-            </select>
-          </label>
+          <fieldset class="session-bases" :disabled="actionBusy">
+            <legend>知识库</legend>
+            <template v-if="activeLibraries.length">
+              <p class="panel-muted">至少选择一个，可同时查询多个知识库。</p>
+              <div class="session-bases-options">
+                <label v-for="item in activeLibraries" :key="item.id">
+                  <input v-model="chosenLibraries" type="checkbox" :value="item.id">
+                  <span>{{ item.name }}</span>
+                </label>
+              </div>
+            </template>
+            <p v-else-if="loading.libraries" class="panel-muted" role="status">正在加载知识库…</p>
+            <p v-else class="panel-muted">
+              {{ errors.libraries ? '暂时无法加载知识库。' : '暂无可选知识库，请先创建或恢复一个。' }}
+              <button v-if="errors.libraries" class="button quiet compact" type="button" @click="loadLibraries">重试</button>
+              <a v-else href="/knowledge-bases" target="_blank" rel="noopener">管理知识库 <span aria-hidden="true">↗</span></a>
+            </p>
+          </fieldset>
         </template>
         <template v-else>
           <p class="panel-muted">{{ sessionContext(action.item) }} · {{ method_name(action.item.compression_method) }}</p>
@@ -357,7 +398,7 @@ async function runAction(operation = 'save') {
         <div class="dialog-actions">
           <button v-if="actionEdit" class="button" type="button" :disabled="actionBusy || actionReadonly" @click="runAction('archive')">{{ action.item.archived ? '恢复' : '归档' }}会话</button>
           <button v-else class="button" type="button" :disabled="actionBusy" @click="dialog.close()">取消</button>
-          <button class="button primary" type="submit" :disabled="actionBusy || actionReadonly">{{ actionBusy ? '正在处理…' : actionEdit ? '保存名称' : '创建' }}</button>
+          <button class="button primary" type="submit" :disabled="actionBusy || actionReadonly || (!actionEdit && !chosenLibraries.length)">{{ actionBusy ? '正在处理…' : actionEdit ? '保存名称' : '创建' }}</button>
         </div>
       </form>
     </dialog>
@@ -454,4 +495,20 @@ async function runAction(operation = 'save') {
 }
 
 .knowledge-tools .button { text-decoration: none; }
+
+.session-bases {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.session-bases legend { padding-inline: 3px; font-size: 13px; }
+.session-bases a { color: var(--accent); }
+.session-bases-options { display: grid; gap: 4px; max-height: 180px; overflow: auto; padding: 2px; }
+.session-bases-options label { display: flex; gap: 7px; align-items: flex-start; min-height: 30px; overflow-wrap: anywhere; cursor: pointer; }
+.session-bases-options input { margin-top: 4px; accent-color: var(--accent); }
 </style>

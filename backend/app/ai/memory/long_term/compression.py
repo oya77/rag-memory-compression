@@ -53,6 +53,7 @@ async def _compress(
     prior = memory.fit_summary_items(prior, budget)
     proposed, clipped = await memory.summarize_history(
         evicted, recent, [_item(record) for record in prior], budget, usage, current_question=question,
+        retry_invalid=True,
     )
     superseded = {record["key"] for record in prior}
     active = {key: record for key, record in records.items() if key not in superseded}
@@ -74,12 +75,13 @@ async def prepare_mem0(
     messages: tuple[memory.HistoryMessage, ...], state: memory.MemoryState, params: AskParams,
     *, current_question: str, scope: str, matched_window: tuple[int, ...] | None = None,
     allow_compression: bool = True, progress: Progress | None = None,
-    store: mem0_store.MemoryStore = mem0_store,
+    store: mem0_store.MemoryStore = mem0_store, manual: bool = False,
 ) -> memory.PreparedHistory:
     """评测可匹配滚动摘要的近期窗口，常规问答按当前会话预算选择。"""
     started = begin(progress, "history_check")
     before = memory.count_history(messages, state.summary)
-    compress = matched_window is not None or (allow_compression and before > params.trigger_tokens)
+    threshold = params.target_tokens if manual else params.trigger_tokens
+    compress = matched_window is not None or (allow_compression and before > threshold)
     report(progress, "history_check", "done", started=started, history_tokens=before,
            trigger_tokens=params.trigger_tokens, target_tokens=params.target_tokens, should_compress=compress)
     usage: dict[str, int | None] = {"input_tokens": 0, "output_tokens": 0}
@@ -116,11 +118,15 @@ async def prepare_mem0(
         if evicted and compress:
             records, clipped = await _compress(scope, records, evicted, recent, current_question, budget, usage, metrics, store)
 
-        query = model.token_tail(current_question, 1500)
-        ranked = await _recall(scope, records, query, metrics, store) if query and budget else []
+        if manual:
+            # 手动报告展示预算内的已保存要点，下一次问答再按实际问题做向量召回。
+            ranked = list(records.values())
+        else:
+            query = model.token_tail(current_question, 1500)
+            ranked = await _recall(scope, records, query, metrics, store) if query and budget else []
         selected = [item for item in (_item(record) for record in ranked) if memory.fit_summary_items([item], budget)]
         selected = memory.fit_summary_items(selected, budget)
-        metrics["recalled"] = len(selected)
+        metrics["previewed" if manual else "recalled"] = len(selected)
         covered = evicted[-1].id if evicted else state.covered_message_id
         if compress:
             report(progress, "history_compress", "done", started=compression_started, compression_method="mem0",
