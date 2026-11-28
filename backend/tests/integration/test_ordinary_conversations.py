@@ -274,6 +274,7 @@ def test_unified_list_orders_both_scopes_and_filters_only_archived_sessions(monk
 
         rows = _data(client.get(url, params={"include_knowledge": "true"}))
         assert [(item["id"], item["scope"], item["knowledge_base_id"]) for item in rows] == [
+            (in_deleted_library, "knowledge", deleted_kb),
             (ordinary, "conversation", None),
             (knowledge_in_archived_library, "knowledge", archived_kb),
             (knowledge, "knowledge", active_kb),
@@ -281,7 +282,9 @@ def test_unified_list_orders_both_scopes_and_filters_only_archived_sessions(monk
             (knowledge_archived, "knowledge", active_kb),
         ]
         active = _data(client.get(url, params={"include_knowledge": "true", "archived": "false"}))
-        assert [item["id"] for item in active] == [ordinary, knowledge_in_archived_library, knowledge]
+        assert [item["id"] for item in active] == [
+            in_deleted_library, ordinary, knowledge_in_archived_library, knowledge,
+        ]
         archived = _data(client.get(url, params={"include_knowledge": "true", "archived": "true"}))
         assert [item["id"] for item in archived] == [ordinary_archived, knowledge_archived]
         default = _data(client.get(url))
