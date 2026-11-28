@@ -1,6 +1,7 @@
 """验证独立压缩、自动报告与累计用量。"""
 
 import json
+import pytest
 
 from fastapi.testclient import TestClient
 from qdrant_client import AsyncQdrantClient
@@ -9,6 +10,8 @@ from app.ai.llm.providers import dashscope as model
 from app.ai.rag.retrieval import qdrant
 from app.main import create_app
 from app.modules.conversation.usage import sum_usage
+from app.ai.memory.long_term import llmlingua_history
+from app.ai.memory.long_term.llmlingua_adapter import CompressionResult
 
 root = "/api/v1/conversations"
 params = {"trigger_tokens": 200, "target_tokens": 100, "keep_turns": 1}
@@ -126,3 +129,67 @@ def test_usage_retains_known_stage_counts_from_incomplete_turn():
         {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
     ])
     assert result == {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25, "unknown_runs": 1}
+
+
+@pytest.mark.parametrize("method", ["full", "recent", "llmlingua"])
+def test_live_methods_manual_automatic_and_switch_preserve_originals(monkeypatch, method):
+    _provider(monkeypatch, [])
+    calls = []
+
+    async def extract(messages, budget):
+        calls.append(messages)
+        first = messages[0]
+        left, right = (1, 9) if len(first.content) > 20 else (0, len(first.content))
+        text = first.content[left:right]
+        items = [{"text": text, "source_message_ids": [first.id], "source_start": left, "source_end": right}]
+        return CompressionResult(text, items, {"classifier_input_tokens": 30, "retained_spans": 1,
+                                               "inference_ms": 2, "called_model": True})
+
+    monkeypatch.setattr(llmlingua_history, "compress_history", extract)
+    with TestClient(create_app()) as client:
+        created = _data(client.post(root, json={"compression_method": method}), 201)
+        url = f"{root}/{created['id']}"
+        first = _ask(client, url, "甲蓝杉预算180元。" + "乙" * 140)
+        original = first["user_message"]
+        result = _data(client.post(f"{url}/compress", json={"params": params}))
+        expected = {"full": "skipped", "recent": "truncated", "llmlingua": "compressed"}[method]
+        assert result["report"]["status"] == expected
+        assert result["report"]["method"] == method
+        assert result["report"]["usage"]["total_tokens"] == 0
+        _ask(client, url, "丙" * 220)
+        done = _ask(client, url, "预算多少？")
+        if method == "llmlingua":
+            assert len(calls) == 2
+            item = done["memory"]["summary_items"][0]
+            assert item["source_message_ids"] == [original["id"]]
+            assert original["content"][item["source_start"]:item["source_end"]] == item["text"]
+            assert item["source_start"] == 1
+        saved = _data(client.get(url))
+        reports = _data(client.get(f"{url}/compression-reports"))
+        assert len(saved["messages"]) == 6
+        assert len(reports) == {"full": 1, "recent": 3, "llmlingua": 2}[method]
+        for target in ("full", "recent", "rolling", "mem0", "llmlingua"):
+            changed = _data(client.patch(url, json={"compression_method": target}))
+            assert changed["compression_method"] == target
+            assert changed["messages"] == saved["messages"]
+        assert _data(client.get(f"{url}/compression-reports")) == reports
+
+
+def test_llmlingua_unavailable_keeps_memory_and_persists_fallback(monkeypatch):
+    _provider(monkeypatch, [])
+
+    async def unavailable(*args):
+        raise RuntimeError("本地权重不可用")
+
+    monkeypatch.setattr(llmlingua_history, "compress_history", unavailable)
+    with TestClient(create_app()) as client:
+        created = _data(client.post(root, json={"compression_method": "llmlingua"}), 201)
+        url = f"{root}/{created['id']}"
+        _ask(client, url, "蓝杉预算180元" + "甲" * 140)
+        before = _data(client.get(url))
+        result = _data(client.post(f"{url}/compress", json={"params": params}))
+        assert result["report"]["status"] == "fallback"
+        after = _data(client.get(url))
+        assert after["messages"] == before["messages"]
+        assert after["memory"] == before["memory"]
+        assert len(_data(client.get(f"{url}/compression-reports"))) == 1

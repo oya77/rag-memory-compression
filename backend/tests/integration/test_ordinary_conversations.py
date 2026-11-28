@@ -97,7 +97,7 @@ def test_empty_install_can_open_and_manage_ordinary_conversations_without_visibl
         assert first["messages"] == []
         second = _data(client.post(f"{root}/conversations", json={"compression_method": "mem0"}), 201)
         assert second["compression_method"] == "mem0"
-        assert client.post(f"{root}/conversations", json={"compression_method": "full"}).status_code == 422
+        assert client.post(f"{root}/conversations", json={"compression_method": "unknown"}).status_code == 422
         assert _data(client.get(f"{root}/knowledge-bases")) == []
 
         first_id, second_id = first["id"], second["id"]

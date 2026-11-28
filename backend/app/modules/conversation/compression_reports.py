@@ -40,7 +40,7 @@ def _report(
         "savings_ratio": saved / before if saved is not None and before else None,
         "usage": _usage(tokens), "params": params,
         "comparison": trace.get("comparison"), "warning": trace.get("warning"),
-        "elapsed_ms": trace.get("elapsed_ms"), "mem0": trace.get("mem0"),
+        "elapsed_ms": trace.get("elapsed_ms"), "mem0": trace.get("mem0"), "llmlingua": trace.get("llmlingua"),
         "message_id": message_id,
     }
 
@@ -56,7 +56,7 @@ async def list_reports(db: AsyncSession, conversation_id: int) -> list[dict]:
         select(QaRun.id, QaRun.created_at, QaRun.trace["context"], QaRun.params, QaRun.tokens["summary"], Message.id)
         .join(Message, QaRun.message_id == Message.id)
         .where(Message.conversation_id == conversation_id, Message.is_deleted.is_(False), QaRun.is_deleted.is_(False),
-               QaRun.trace["context"]["status"].as_string().in_(("compressed", "fallback")))
+               QaRun.trace["context"]["status"].as_string().in_(("compressed", "truncated", "fallback")))
     )
     reports = []
     for id, created_at, trace, params, usage, message_id in automatic:
@@ -101,17 +101,20 @@ async def _save_manual(
     state = context.memory
     tokens = _usage({"input_tokens": 0, "output_tokens": 0})
     if prepared is None:
-        trace["warning"] = "当前历史已在压缩目标内"
+        trace["warning"] = "完整历史方案保留全部原文" if context.compression_method == "full" else "当前历史已在压缩目标内"
     else:
         tokens = _usage(prepared.usage)
         if "mem0" in prepared.trace:
             trace["mem0"] = prepared.trace["mem0"]
-        if prepared.trace["status"] == "compressed":
+        if "llmlingua" in prepared.trace:
+            trace["llmlingua"] = prepared.trace["llmlingua"]
+        if prepared.trace["status"] in ("compressed", "truncated", "unchanged"):
             state = prepared.memory
             await service._validate_sources(db, context, state)
             saved = await service._get_memory(db, context.conversation_id)
             service._set_memory(db, context.conversation_id, saved, asdict(state))
-            trace.update(status="compressed", after_tokens=prepared.trace["after_tokens"])
+            trace.update(status="skipped" if prepared.trace["status"] == "unchanged" else prepared.trace["status"],
+                         after_tokens=prepared.trace["after_tokens"])
             trace["comparison"]["after"] = _snapshot(trace["after_tokens"], state, prepared.trace["retained_message_ids"])
         else:
             trace.update(status="fallback", warning="本次压缩未完成，已保留现有会话历史")
@@ -129,11 +132,19 @@ async def compress_now(db: AsyncSession, conversation_id: int, params: AskParams
         started = perf_counter()
         before = count_history(context.messages, context.memory.summary)
         prepared = None
-        if before > params.target_tokens:
+        if context.compression_method == "recent":
+            from app.ai.memory.short_term.baseline import baseline_history
+
+            prepared = baseline_history(context.messages, params, "recent", state=context.memory)
+        elif before > params.target_tokens and context.compression_method != "full":
             if context.compression_method == "mem0":
                 scope = f"kb-{context.knowledge_base_id}-session-{conversation_id}"
                 prepared = await prepare_mem0(context.messages, context.memory, params, current_question="",
                                               scope=scope, manual=True)
+            elif context.compression_method == "llmlingua":
+                from app.ai.memory.long_term.llmlingua_history import prepare_history
+
+                prepared = await prepare_history(context.messages, context.memory, params, manual=True)
             else:
                 prepared = await history.prepare_history(context.messages, context.memory, params, manual=True)
         return await _save_manual(db, context, params, before, prepared, round((perf_counter() - started) * 1000, 2))

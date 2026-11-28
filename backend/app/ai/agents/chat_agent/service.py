@@ -11,7 +11,8 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.llm.providers import dashscope as model
-from app.ai.memory.progress import Progress, begin, report
+from app.ai.memory.progress import Progress
+from app.ai.memory.short_term.baseline import baseline_history
 from app.ai.memory.short_term import history as memory
 from app.ai.prompts.qa import answer_prompt, chat_prompt, route_prompt
 from app.ai.prompts.qa import compose_messages as _messages
@@ -95,6 +96,8 @@ async def _route(
     fallback = _document_intent(question, history)
     if greeting_pattern.fullmatch(question):
         trace["reason"] = "greeting"
+    elif re.search(r"(?:只|仅)(?:回忆|根据|依据).{0,16}(?:对话|会话|聊天)", question) and not source_pattern.search(question):
+        trace["reason"] = "explicit_conversation_request"
     elif not any(source.version_ids for source in sources):
         if fallback:
             trace["route"] = "knowledge"
@@ -175,52 +178,22 @@ async def _retrieve(db: AsyncSession, kb_ids: tuple[int, ...], query: str, top_k
     }
 
 
-def baseline_history(
-    messages: tuple[memory.HistoryMessage, ...], params: AskParams, method: str,
-    *, matched_ids: list[int] | None = None, progress: Progress | None = None,
-) -> memory.PreparedHistory:
-    started = begin(progress, "history_check")
-    before = memory.count_history(messages, "")
-    report(progress, "history_check", "done", started=started, history_tokens=before,
-           trigger_tokens=params.trigger_tokens, target_tokens=params.target_tokens, should_compress=False)
-    recent = messages
-    if method == "recent":
-        started = begin(progress, "history_split")
-        if matched_ids is None:
-            start, _ = memory.recent_window(messages, params.keep_turns, params.target_tokens)
-            recent = messages[start:]
-        else:
-            chosen = set(matched_ids)
-            recent = tuple(item for item in messages if item.id in chosen)
-        retained = {item.id for item in recent}
-        report(progress, "history_split", "done", started=started, retained_turns=len(recent) // 2,
-               retained_message_ids=[item.id for item in recent],
-               evicted_message_ids=[item.id for item in messages if item.id not in retained])
-    else:
-        report(progress, "history_split", "skipped")
-    report(progress, "history_compress", "skipped", compression_method=method)
-    started = begin(progress, "history_assemble")
-    after = memory.count_history(recent, "")
-    return memory.assemble_history(
-        recent, "", memory.MemoryState(history_tokens=after),
-        {"status": "unchanged", "before_tokens": before, "after_tokens": after,
-         "retained_turns": len(recent) // 2, "retained_message_ids": [item.id for item in recent]},
-        {"input_tokens": 0, "output_tokens": 0}, progress, started=started,
-    )
-
-
 async def _prepare_history(
     context: conversation.AskContext, params: AskParams, question: str, progress: Progress,
 ) -> memory.PreparedHistory:
     method = context.compression_method
     if method in {"full", "recent"}:
-        return baseline_history(context.messages, params, method, progress=progress)
+        return baseline_history(context.messages, params, method, progress=progress, state=context.memory)
     if method == "mem0":
         from app.ai.memory.long_term.compression import prepare_mem0
 
         scope = f"kb-{context.knowledge_base_id}-session-{context.conversation_id}"
         return await prepare_mem0(context.messages, context.memory, params, current_question=question, scope=scope,
                                   progress=progress)
+    if method == "llmlingua":
+        from app.ai.memory.long_term.llmlingua_history import prepare_history
+
+        return await prepare_history(context.messages, context.memory, params, progress=progress)
     return await memory.prepare_history(context.messages, context.memory, params, current_question=question,
                                         progress=progress)
 
@@ -260,14 +233,19 @@ async def ask_events(db: AsyncSession, context: conversation.AskContext, payload
             await asyncio.gather(pending, return_exceptions=True)
             raise
         prepared = await pending
+        context_model = None
+        if context.compression_method == "llmlingua":
+            context_model = prepared.trace.get("llmlingua", {}).get("model")
+        elif context.compression_method not in ("full", "recent") and prepared.trace["status"] != "unchanged":
+            context_model = config.auxiliary_model()
         trace["context"] = {
             **prepared.trace,
             "pipeline": pipeline,
             "compression_method": context.compression_method,
             "elapsed_ms": _elapsed(step_started),
-            "model": config.auxiliary_model() if prepared.trace["status"] != "unchanged" else None,
+            "model": context_model,
         }
-        if prepared.trace["status"] == "compressed":
+        if prepared.trace["status"] in ("compressed", "truncated"):
             trace["context"]["comparison"] = {
                 "before": {
                     "tokens": prepared.trace["before_tokens"],

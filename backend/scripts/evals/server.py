@@ -13,7 +13,7 @@ from app.main import create_app
 
 
 async def serve(strategy: str, ready: Path, stop: Path) -> None:
-    mode = None if strategy == "mem0" else strategy
+    mode = None
     app = create_app(eval_history_mode=mode)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, access_log=False))
     with socket.socket() as listener:

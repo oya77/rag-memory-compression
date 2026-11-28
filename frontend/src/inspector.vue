@@ -85,7 +85,7 @@ const records = computed(() => {
   const result = []
   for (const message of props.conversation?.messages ?? []) {
     const step = traceStep(message.run?.trace, 'context')
-    if ((step?.compression_status ?? step?.status) !== 'compressed') continue
+    if ((step?.compression_status ?? step?.status) !== 'compressed' && (step?.compression_status ?? step?.status) !== 'truncated') continue
     const date = timestamp(message.created_at)
     const number = step.compressions ?? result.length + 1
     result.push({ id: message.id, step, number, label: `第 ${number} 次${date ? ' · ' + date : ''}` })
@@ -108,7 +108,7 @@ const record_comparison = computed(() => {
 const selected_comparison = ref(null)
 const reportCompareError = ref(null)
 const methodChoice = ref('rolling')
-const reportStatuses = { compressed: '已压缩', fallback: '已回退', skipped: '已跳过' }
+const reportStatuses = { compressed: '已压缩', truncated: '已截断', fallback: '已回退', skipped: '已跳过' }
 const returnPanel = computed(() => props.panel === 'trace' && props.traceBack === 'reports' ? 'reports' : 'memory')
 
 watch([method, () => props.conversation?.id], ([value]) => { methodChoice.value = value }, { immediate: true })
@@ -176,7 +176,7 @@ const budget_status = computed(() => {
 const history_stages = computed(() => [
   { key: 'history_check', label: '阈值检查' },
   { key: 'history_split', label: '历史分段与近期窗口' },
-  { key: 'history_compress', label: trace_method.value === 'mem0' ? '提取、写入与召回' : '生成并合并摘要' },
+  { key: 'history_compress', label: trace_method.value === 'mem0' ? '提取、写入与召回' : trace_method.value === 'llmlingua' ? '本地分类与原话抽取' : '生成并合并摘要' },
   { key: 'history_assemble', label: '组装历史上下文' },
   { key: 'history_save', label: '保存本轮回答' },
 ].map(stage => ({ ...stage, data: live.value ? props.stream.steps[stage.key] : context.value.pipeline?.[stage.key] })))
@@ -292,13 +292,19 @@ function quick() {
                 <select v-model="methodChoice" :disabled="readonly || controlsBusy">
                   <option value="rolling">滚动摘要</option>
                   <option value="mem0">Mem0</option>
+                  <option value="llmlingua">LLMLingua-2</option>
+                  <option value="full">完整历史</option>
+                  <option value="recent">仅近期</option>
                 </select>
               </label>
               <button class="button compact" type="button" :disabled="readonly || controlsBusy || methodChoice === method" @click="emit('change-method', methodChoice)">{{ operation?.busy && operation.kind === 'method' ? '正在应用…' : '应用方式' }}</button>
             </div>
             <p v-if="methodChoice !== method" class="panel-muted">切换会重置当前记忆，保留原话和历史报告。</p>
+            <p v-if="method === 'full'" class="panel-muted">每轮带入完整原话。生成报告可记录当前用量。</p>
+            <p v-if="method === 'recent'" class="panel-muted">每轮按最近轮数和目标预算保留原话，截断结果自动保存报告。</p>
+            <p v-if="method === 'llmlingua'" class="panel-muted">本地分类器抽取原话，逐段保留出处。抽取可能丢失早期名称、数字和更正，请结合报告核对。</p>
             <div class="record-actions">
-              <button class="button primary compact" type="button" :disabled="readonly || controlsBusy || methodChoice !== method" @click="emit('compress')">{{ operation?.busy && operation.kind === 'compress' ? '正在压缩…' : '立即压缩' }}</button>
+              <button class="button primary compact" type="button" :disabled="readonly || controlsBusy || methodChoice !== method" @click="emit('compress')">{{ operation?.busy && operation.kind === 'compress' ? '正在处理…' : method === 'full' ? '生成报告' : method === 'recent' ? '应用窗口' : '立即压缩' }}</button>
               <button class="button compact" type="button" @click="emit('panel', 'reports')">查看压缩报告</button>
             </div>
             <p v-if="readonly" class="panel-muted">当前会话只读。</p>
@@ -344,7 +350,7 @@ function quick() {
           </section>
 
           <section class="panel-section compression-card">
-            <h3>{{ method === 'mem0' ? '最近注入的记忆' : '当前摘要' }}</h3>
+            <h3>{{ method === 'mem0' ? '最近注入的记忆' : method === 'llmlingua' ? '保留的原话片段' : '当前摘要' }}</h3>
             <p class="panel-muted">覆盖范围 · {{ covered || '暂无' }}</p>
             <ul v-if="items?.length" class="memory-items">
               <li v-for="(item, index) in items" :key="item.text + ':' + index">
@@ -403,6 +409,7 @@ function quick() {
               <dt>模型合计 token</dt><dd>{{ reported_tokens(report.usage?.total_tokens) }}</dd>
             </dl>
             <p v-if="report.warning" class="panel-muted">{{ report.warning }}</p>
+            <p v-if="report.llmlingua" class="panel-muted">本地分类器处理 {{ count(report.llmlingua.classifier_input_tokens) }} token · 保留 {{ count(report.llmlingua.retained_spans) }} 段 · 推理 {{ duration({ elapsed_ms: report.llmlingua.inference_ms }) }}</p>
             <div v-if="report.comparison || sources.get(report.message_id)?.run" class="record-actions">
               <button v-if="report.comparison" class="button compact" type="button" @click="open_report_comparison(report)">前后对比</button>
               <button v-if="sources.get(report.message_id)?.run" class="button quiet compact" type="button" @click="emit('report-trace', report.message_id)">查看本轮过程</button>
@@ -444,7 +451,9 @@ function quick() {
                 <div v-if="context.before_tokens != null">
                   <p>历史 token · {{ count(context.before_tokens) }} → {{ count(context.after_tokens) }}</p>
                   <p>保留 {{ count(context.retained_turns) }} 轮完整问答</p>
-                  <p v-if="compression_status === 'compressed'">{{ trace_method === 'mem0' ? '已使用 Mem0 压缩历史' : '已更新滚动摘要' }}</p>
+                  <p v-if="compression_status === 'compressed'">已使用 {{ method_name(trace_method) }} 压缩历史</p>
+                  <p v-if="compression_status === 'truncated'">已按近期窗口截断历史</p>
+                  <p v-if="context.llmlingua" class="panel-muted">本地分类器处理 {{ count(context.llmlingua.classifier_input_tokens) }} token · 保留 {{ count(context.llmlingua.retained_spans) }} 段 · 推理 {{ duration({ elapsed_ms: context.llmlingua.inference_ms }) }}</p>
                   <p v-if="compression_status === 'fallback'">本轮使用压缩回退</p>
                   <p v-if="context.warning">{{ context.warning }}</p>
                   <p v-if="context.summary_truncated">摘要按预算裁剪了部分要点。</p>

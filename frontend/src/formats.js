@@ -55,5 +55,5 @@ export function routeName(route) {
 }
 
 export function method_name(method) {
-  return method === 'mem0' ? 'Mem0' : '滚动摘要'
+  return { full: '完整历史', recent: '仅近期', rolling: '滚动摘要', mem0: 'Mem0', llmlingua: 'LLMLingua-2' }[method] ?? method
 }

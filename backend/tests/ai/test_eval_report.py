@@ -38,6 +38,17 @@ def _report(rows, mode="e2e", repeats=3, full_suite=True):
                      repeats=repeats, full_suite=full_suite)
 
 
+def test_e2e_rejects_a_baseline_that_actually_used_rolling_compression():
+    rows = list(_rows())
+    for row in rows:
+        if row["strategy"] == "full":
+            row["context_trace"] = {"compression_method": "rolling"}
+    result = _report(rows)
+    assert result["acceptance"]["full_execution"] is False
+    assert result["strategies"]["full"]["errors"]
+    assert result["completion"]["status"] == "failed"
+
+
 def test_e2e_accepts_complete_paired_results_for_both_compression_methods():
     report = _report(_rows())
 

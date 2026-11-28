@@ -58,7 +58,7 @@ def test_create_persists_compression_method_and_additive_memory_contract(monkeyp
         rolling = client.post(url, json={}).json()["data"]
         assert rolling["compression_method"] == "rolling"
         assert rolling["memory"]["summary_items"] is None
-        assert client.post(url, json={"compression_method": "full"}).status_code == 422
+        assert client.post(url, json={"compression_method": "unknown"}).status_code == 422
         response = client.post(url, json={"compression_method": "mem0"})
         assert response.status_code == 201
         session_id = response.json()["data"]["id"]

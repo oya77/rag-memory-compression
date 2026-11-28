@@ -203,7 +203,7 @@ async def _conversation(
     persisted_memory = None
     try:
         conversation = await _request(client, "POST", f"/knowledge-bases/{kb_id}/conversations",
-                                      json={"compression_method": "mem0" if strategy == "mem0" else "rolling"})
+                                      json={"compression_method": strategy})
         conversation_id = conversation["id"]
     except Exception as exc:
         prior_error = str(exc) or type(exc).__name__

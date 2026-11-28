@@ -304,9 +304,7 @@ async def get_ask_context(db: AsyncSession, conversation_id: int, *, history_mod
         scope, ids = await open_conversation_scope(db, row)
         state = _memory_state(await _get_memory(db, row.id))
         method = history_mode or row.compression_method
-        if method in {"full", "recent"}:
-            state = MemoryState()
-        messages = await _read_history(db, row.id, state.covered_message_id)
+        messages = await _read_history(db, row.id, None if method in {"full", "recent"} else state.covered_message_id)
         return AskContext(row.id, row.knowledge_base_id, row.revision, messages, state, method, scope, ids)
 
 
@@ -321,12 +319,25 @@ async def _validate_sources(db: AsyncSession, context: AskContext, memory: Memor
     sources = sorted(ids)
     for start in range(0, len(sources), 500):
         batch = sources[start:start + 500]
-        rows = await db.scalars(select(Message.id).where(
+        rows = (await db.execute(select(Message.id, Message.content).where(
             Message.conversation_id == context.conversation_id,
             Message.id.in_(batch), Message.id <= (memory.covered_message_id or 0), Message.is_deleted.is_(False),
-        ))
-        if set(rows) != set(batch):
+        ))).all()
+        originals = dict(rows)
+        if set(originals) != set(batch):
             raise BusinessError(409, "压缩出处已变化，请重试本轮问答")
+        if context.compression_method == "llmlingua":
+            for item in items:
+                references = item["source_message_ids"]
+                if len(references) != 1:
+                    raise BusinessError(409, "抽取片段必须对应一条原消息")
+                source = references[0]
+                if source in originals:
+                    left, right = item.get("source_start"), item.get("source_end")
+                    text = originals[source]
+                    if (type(left) is not int or type(right) is not int or
+                            not 0 <= left < right <= len(text) or text[left:right] != item["text"]):
+                        raise BusinessError(409, "抽取片段与保存的原话不符")
 
 
 def _set_memory(db: AsyncSession, conversation_id: int, saved: ConversationMemory | None, state: dict) -> None:

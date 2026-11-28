@@ -44,8 +44,6 @@ def main() -> int:
 
     if args.repeats < 1 or args.jobs < 1:
         parser.error("--repeats 和 --jobs 必须为正整数")
-    if "llmlingua" in args.strategy and args.mode != "replay":
-        parser.error("LLMLingua-2 在压缩实验和固定回放中运行，请使用 --mode replay")
     from app.core import config
     from app.modules.conversation.schemas import AskParams
 

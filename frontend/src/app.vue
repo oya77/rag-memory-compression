@@ -369,6 +369,9 @@ async function runAction(operation = 'save') {
             <select v-model="method" :disabled="actionBusy">
               <option value="rolling">滚动摘要</option>
               <option value="mem0">Mem0</option>
+              <option value="llmlingua">LLMLingua-2</option>
+              <option value="full">完整历史</option>
+              <option value="recent">仅近期</option>
             </select>
           </label>
           <fieldset class="session-bases" :disabled="actionBusy">

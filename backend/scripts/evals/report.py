@@ -161,7 +161,10 @@ def aggregate(
         all_rows = [row for row in records if row["strategy"] == name]
         rows = [row for row in all_rows if not row.get("control")]
         checks = [row for row in rows if row.get("check")]
-        failures = [row for row in all_rows if row["status"] == "error"]
+        failures = [row for row in all_rows if row["status"] == "error" or (
+            mode == "e2e" and (actual := (row.get("context_trace") or {}).get("compression_method")) is not None
+            and actual != name
+        )]
         control_failures = [row for row in all_rows if row.get("control") and (
             row["status"] == "error" or row.get("context_status") == "fallback"
         )]
@@ -183,7 +186,8 @@ def aggregate(
                                   for row in checks if row.get("critical") and not _passed(row)],
             "control_failures": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"]}
                                  for row in control_failures],
-            "errors": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"], "error": row.get("error")}
+            "errors": [{"case": row["case"], "trial": row["trial"], "turn": row["turn"],
+                        "error": row.get("error") or "实际上下文方案与评测组不一致"}
                        for row in failures],
             "usage": usage,
             "memory_activity": activity,
@@ -256,10 +260,10 @@ def aggregate(
                 paired.get(key, {}).get(name, {}).get("compressions", 0) >= cases[key[0]]
                 for key in compression_sessions
             ) if ready(name) and compression_sessions else None
-            if mode == "e2e" and name != "llmlingua":
+            if mode == "e2e":
                 saving = _input_saving(paired, long_sessions, name, cases)
                 savings[name] = saving
-                gate = "long_input_saving" if name == "rolling" else "mem0_long_input_saving"
+                gate = "long_input_saving" if name == "rolling" else f"{name}_long_input_saving"
                 acceptance[gate] = (
                     saving["input_saving"] >= 0.20 - 1e-12
                     if ready("full") and ready(name) and saving["input_saving"] is not None

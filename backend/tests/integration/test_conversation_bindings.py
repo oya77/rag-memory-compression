@@ -145,7 +145,7 @@ def test_method_switch_rebuilds_from_raw_history_and_preserves_old_runs(monkeypa
             assert client.patch(url, json={"compression_method": "rolling"}).status_code == 409
             same = _data(client.patch(url, json={"compression_method": "mem0"}))
             assert same["memory"] == before["memory"]
-        assert client.patch(url, json={"compression_method": "full"}).status_code == 422
+        assert client.patch(url, json={"compression_method": "unknown"}).status_code == 422
         changed = _data(client.patch(url, json={"compression_method": "rolling"}))
         assert changed["messages"] == before["messages"]
         assert changed["compression_method"] == "rolling"

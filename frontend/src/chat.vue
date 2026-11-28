@@ -53,6 +53,8 @@ const trigger = computed(() => props.params.trigger_tokens)
 const compressions = computed(() => memory.value?.compressions ?? 0)
 const pending = computed(() => !sending.value && !archived.value && !libraryUnavailable.value && tokens.value > trigger.value)
 const compression = computed(() => {
+  if (props.conversation?.compression_method === 'full') return '完整保留'
+  if (props.conversation?.compression_method === 'recent') return '近期窗口'
   if (stream.value?.phase === 'compress' || (stream.value?.steps?.history_compress?.status === 'running' && stream.value?.steps?.history_check?.should_compress)) return '压缩中'
   if (stream.value?.steps?.context?.compression_status === 'compressed') return '本轮已压缩'
   if (stream.value?.steps?.context?.compression_status === 'fallback') return '本轮压缩回退'
@@ -73,7 +75,7 @@ const turns = computed(() => {
     const route = answerRoute(message.run)
     const chunks = route === 'chat' ? null : retrievedChunks(message.run?.trace)
     const context = traceStep(message.run?.trace, 'context')
-    const compressed = (context?.compression_status ?? context?.status) === 'compressed' ? context : null
+    const compressed = ['compressed', 'truncated'].includes(context?.compression_status ?? context?.status) ? context : null
     const details = { answer: message, route, compressed, retrievedCount: chunks?.length ?? (route === 'knowledge' ? 0 : null) }
     const previous = result.at(-1)
     if (previous?.question && !previous.answer) {
@@ -240,7 +242,7 @@ onMounted(() => {
                 >本轮过程</button>
               </div>
               <div v-if="turn.compressed" class="turn-compression">
-                <span class="badge good">已完成历史压缩</span>
+                <span class="badge good">{{ turn.compressed.status === 'truncated' ? '已应用近期窗口' : '已完成历史压缩' }}</span>
                 <button v-if="turn.compressed.comparison" class="button compact quiet" type="button" @click="emit('compare', turn.answer.id)">查看前后对比</button>
               </div>
             </div>

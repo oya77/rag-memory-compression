@@ -80,6 +80,21 @@ def _index_document(client, kb_id, *, name="warranty.txt", text=source):
     return item
 
 
+@pytest.mark.parametrize("question,route", [
+    ("只回忆我们这条对话最初确定的活动，代号和预算是多少？", "chat"),
+    ("仅根据我们的聊天记录回忆预算。", "chat"),
+    ("只回忆我们的对话，并根据资料核对电池保修。", "knowledge"),
+])
+def test_explicit_conversation_recall_keeps_selected_library_from_overriding_intent(workbench, question, route):
+    client, kb_id, conversation_id, state = workbench
+    _index_document(client, kb_id)
+    state["embedding"].clear()
+    result = _ask(client, conversation_id, question)
+    assert result[-1][1]["message"]["run"]["trace"]["route"]["route"] == route
+    assert bool(state["classification"]) == (route == "knowledge")
+    assert bool(state["embedding"]) == (route == "knowledge")
+
+
 def _create_library(client, name):
     response = client.post(f"{root}/knowledge-bases", json={"name": name})
     assert response.status_code == 201, response.text

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 title_text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 question_text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=24000)]
 knowledge_id = Annotated[int, Field(strict=True, ge=0)]
-compression_type = Literal["rolling", "mem0"]
+compression_type = Literal["full", "recent", "rolling", "mem0", "llmlingua"]
 
 
 class ConversationCreate(BaseModel):
